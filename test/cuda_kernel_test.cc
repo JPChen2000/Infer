@@ -828,6 +828,40 @@ TEST(cuda_kernel_test, SplitRunsOnCudaFP16AlongNegativeAxis) {
 #endif
 }
 
+TEST(cuda_kernel_test, SplitRunsOnCudaThreeOutputsWithUnevenMiddleAxisSections) {
+#ifndef FEATHER_WITH_CUDA
+    GTEST_SKIP() << "CUDA kernels are not built";
+#else
+    if (!HasCudaDevice()) {
+        GTEST_SKIP() << "CUDA device is not available";
+    }
+
+    auto input = std::make_shared<feather::Tensor>();
+    input->Assign<float>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {2, 5});
+    auto out0 = std::make_shared<feather::Tensor>(std::vector<int64_t>{2, 2});
+    auto out1 = std::make_shared<feather::Tensor>(std::vector<int64_t>{2, 1});
+    auto out2 = std::make_shared<feather::Tensor>(std::vector<int64_t>{2, 2});
+
+    feather::operators::SplitParam param;
+    param.input = input;
+    param.outputs = {out0, out1, out2};
+    param.axis = 1;
+
+    auto kernel =
+        feather::KernelDispatcher::instance().create(feather::DeviceType::CUDA, feather::DataType::FP32, "Split");
+    ASSERT_NE(kernel, nullptr);
+    kernel->SetParam(&param);
+    ASSERT_EQ(kernel->compute(), 0);
+
+    const std::vector<float> expected0 = {1, 2, 6, 7};
+    const std::vector<float> expected1 = {3, 8};
+    const std::vector<float> expected2 = {4, 5, 9, 10};
+    for (size_t i = 0; i < expected0.size(); ++i) EXPECT_FLOAT_EQ(out0->data<float>()[i], expected0[i]);
+    for (size_t i = 0; i < expected1.size(); ++i) EXPECT_FLOAT_EQ(out1->data<float>()[i], expected1[i]);
+    for (size_t i = 0; i < expected2.size(); ++i) EXPECT_FLOAT_EQ(out2->data<float>()[i], expected2[i]);
+#endif
+}
+
 TEST(cuda_kernel_test, TransposeRunsOnCudaFP32WithThreeDimPerm) {
 #ifndef FEATHER_WITH_CUDA
     GTEST_SKIP() << "CUDA kernels are not built";

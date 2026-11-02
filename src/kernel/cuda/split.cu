@@ -16,6 +16,7 @@
 #include "src/kernel/split.h"
 
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "core/kernel.h"
@@ -53,6 +54,71 @@ __global__ void SplitCopyKernelCuda(const T* input, T* out, int64_t total, int64
     out[linear] = input[input_idx];
 }
 
+template <typename T, int OutputCount>
+struct SplitOutputSetCuda {
+    T* data[OutputCount];
+    int64_t axis_size[OutputCount];
+    int64_t axis_offset[OutputCount];
+    int64_t end[OutputCount];
+};
+
+template <typename T, int OutputCount>
+__global__ void SplitMultiOutputKernelCuda(const T* input, SplitOutputSetCuda<T, OutputCount> outputs,
+                                           int64_t total, int64_t inner, int64_t input_axis) {
+    const int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (linear >= total) return;
+
+    int output = 0;
+    while (output + 1 < OutputCount && linear >= outputs.end[output]) ++output;
+    const int64_t previous_end = output == 0 ? 0 : outputs.end[output - 1];
+    const int64_t local = linear - previous_end;
+    const int64_t axis_size = outputs.axis_size[output];
+    const int64_t inner_idx = local % inner;
+    const int64_t axis_idx = (local / inner) % axis_size;
+    const int64_t outer_idx = local / (axis_size * inner);
+    const int64_t input_idx = (outer_idx * input_axis + outputs.axis_offset[output] + axis_idx) * inner + inner_idx;
+    outputs.data[output][local] = input[input_idx];
+}
+
+template <typename T, int OutputCount>
+int LaunchSplitMultiOutputCuda(const T* input, std::vector<cuda_detail::DeviceBuffer<T>>& buffers,
+                               const std::vector<int64_t>& axis_sizes, int64_t outer, int64_t inner,
+                               int64_t input_axis, int64_t total) {
+    SplitOutputSetCuda<T, OutputCount> outputs{};
+    int64_t axis_offset = 0;
+    int64_t element_end = 0;
+    for (int i = 0; i < OutputCount; ++i) {
+        outputs.data[i] = buffers[static_cast<size_t>(i)].get();
+        outputs.axis_size[i] = axis_sizes[static_cast<size_t>(i)];
+        outputs.axis_offset[i] = axis_offset;
+        axis_offset += outputs.axis_size[i];
+        element_end += outer * outputs.axis_size[i] * inner;
+        outputs.end[i] = element_end;
+    }
+    if (total == 0) return 0;
+    SplitMultiOutputKernelCuda<T, OutputCount>
+        <<<static_cast<int>(cuda_detail::DivUp(total, cuda_detail::kCudaThreads)), cuda_detail::kCudaThreads, 0,
+           cuda_detail::InferenceStream()>>>(input, outputs, total, inner, input_axis);
+    return cuda_detail::CudaCheck(cudaGetLastError());
+}
+
+template <typename T>
+int LaunchSplitMultiOutputCuda(const T* input, std::vector<cuda_detail::DeviceBuffer<T>>& buffers,
+                               const std::vector<int64_t>& axis_sizes, int64_t outer, int64_t inner,
+                               int64_t input_axis, int64_t total) {
+    switch (buffers.size()) {
+        case 1: return LaunchSplitMultiOutputCuda<T, 1>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 2: return LaunchSplitMultiOutputCuda<T, 2>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 3: return LaunchSplitMultiOutputCuda<T, 3>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 4: return LaunchSplitMultiOutputCuda<T, 4>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 5: return LaunchSplitMultiOutputCuda<T, 5>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 6: return LaunchSplitMultiOutputCuda<T, 6>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 7: return LaunchSplitMultiOutputCuda<T, 7>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        case 8: return LaunchSplitMultiOutputCuda<T, 8>(input, buffers, axis_sizes, outer, inner, input_axis, total);
+        default: return -1;
+    }
+}
+
 template <DataType dtype>
 int RunSplit(feather::operators::SplitParam* param, const char* timer_name) {
     AutoTimer timer(timer_name);
@@ -73,27 +139,37 @@ int RunSplit(feather::operators::SplitParam* param, const char* timer_name) {
         return -1;
     }
     std::vector<cuda_detail::DeviceBuffer<T>> outputs(param->outputs.size());
+    std::vector<int64_t> output_axis_sizes(param->outputs.size());
     for (size_t i = 0; i < param->outputs.size(); ++i) {
         if (param->outputs[i] == nullptr ||
             cuda_detail::AllocateTensorOnDevice(param->outputs[i].get(), &outputs[i]) != 0) {
             return -1;
         }
         param->outputs[i]->set_data_type(dtype);
+        if (param->outputs[i]->dims().size() != in_dims.size()) return -1;
+        output_axis_sizes[i] = param->outputs[i]->dims()[axis];
     }
-    int64_t axis_offset = 0;
-    for (size_t i = 0; i < param->outputs.size(); ++i) {
-        const int64_t output_axis = param->outputs[i]->dims()[axis];
-        const int64_t copy_count = output_axis * inner;
-        const int64_t total = outer * copy_count;
-        if (total > 0) {
-            SplitCopyKernelCuda<T><<<static_cast<int>(cuda_detail::DivUp(total, cuda_detail::kCudaThreads)),
-                                     cuda_detail::kCudaThreads, 0, cuda_detail::InferenceStream()>>>(
-                input.get(), outputs[i].get(), total, output_axis, inner, input_axis, axis_offset);
-            if (cuda_detail::CudaCheck(cudaGetLastError()) != 0) {
-                return -1;
+    if (param->outputs.size() <= 8) {
+        const int64_t output_axis_sum = std::accumulate(output_axis_sizes.begin(), output_axis_sizes.end(), int64_t{0});
+        if (output_axis_sum != input_axis ||
+            LaunchSplitMultiOutputCuda(input.get(), outputs, output_axis_sizes, outer, inner, input_axis,
+                                       param->input->numel()) != 0) return -1;
+    } else {
+        int64_t axis_offset = 0;
+        for (size_t i = 0; i < param->outputs.size(); ++i) {
+            const int64_t output_axis = output_axis_sizes[i];
+            const int64_t copy_count = output_axis * inner;
+            const int64_t total = outer * copy_count;
+            if (total > 0) {
+                SplitCopyKernelCuda<T><<<static_cast<int>(cuda_detail::DivUp(total, cuda_detail::kCudaThreads)),
+                                         cuda_detail::kCudaThreads, 0, cuda_detail::InferenceStream()>>>(
+                    input.get(), outputs[i].get(), total, output_axis, inner, input_axis, axis_offset);
+                if (cuda_detail::CudaCheck(cudaGetLastError()) != 0) {
+                    return -1;
+                }
             }
+            axis_offset += output_axis;
         }
-        axis_offset += output_axis;
     }
     for (size_t i = 0; i < param->outputs.size(); ++i) {
         if (cuda_detail::CopyDeviceToTensor(&outputs[i], param->outputs[i].get()) != 0) {
