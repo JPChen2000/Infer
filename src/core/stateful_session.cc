@@ -139,7 +139,7 @@ Status ApplyValidatedState(RuntimeGraph& graph, const StateBinding& binding, Dev
     graph.Backend().HostWritten(*input);
     return Status::Ok();
 }
-Status ApplyStateBindings(RuntimeGraph& graph, const std::vector<StateBinding>& bindings, DeviceType device) {
+Status ApplyStateBindingsImpl(RuntimeGraph& graph, const std::vector<StateBinding>& bindings, DeviceType device) {
     const auto contract = StateBindingAccess::Check(graph);
     if (!contract.ok()) return contract;
     struct Update {
@@ -231,6 +231,10 @@ Status ApplyStateBindings(RuntimeGraph& graph, const std::vector<StateBinding>& 
 }
 
 }  // namespace
+
+Status ApplyStateBindings(RuntimeGraph& graph, const std::vector<StateBinding>& bindings, DeviceType device) {
+    return ApplyStateBindingsImpl(graph, bindings, device);
+}
 
 Status ApplyStateBinding(RuntimeGraph& graph, const StateBinding& binding, DeviceType device) {
     return ApplyStateBindings(graph, {binding}, device);

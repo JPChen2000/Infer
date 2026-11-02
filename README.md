@@ -28,7 +28,7 @@ Feather 意为羽毛，呼应轻量、高效的设计目标。仓库地址为 `J
 | 精度 | FP32、FP16、BF16，以及部分算子的 FP8、INT8 路径 |
 | 存储 | 权重映射、只读权重共享与写时复制、延迟分配、串行主机激活 arena |
 | 模型工具 | ONNX → `.fth`、布局转换、INT8 校准与量化、结果比较 |
-| 示例与测量 | 分类、YOLOv5、ViT、Qwen、FLUX.2 示例；算子 benchmark 与运行节点 profiling |
+| 示例与测量 | 分类、YOLOv5、ViT、Qwen、FLUX.2、Whisper 示例；算子 benchmark 与运行节点 profiling |
 
 不同算子的 dtype、layout 和后端覆盖存在差异；支持一种数据类型不代表所有算子都有对应的原生实现。
 
@@ -140,6 +140,7 @@ build-cuda/bin/cuda_diagnostics
 | 视觉 Transformer | `vit_demo`、`tools/export_vit_model.py` | 固定形状导出；部分聚合算子展开为基础算子 |
 | 文本与状态推理 | `qwen_demo`、`tools/export_qwen35_optimized.py`、`tools/export_qwen35_model.py`、`tools/export_transformer_models.py` | 指定导出配置，含通用状态更新与模型专用优化 |
 | 文生图 | `flux2_demo`、`tools/export_flux2_model.py` | FLUX.2 Klein 4B 四步蒸馏版，固定形状、FP32/BF16、纯 C++ 分阶段执行；[权重、导出、运行与验证边界](docs/flux2.md) |
+| 语音识别 | `whisper_demo`、`tools/export_whisper_model.py` | 多语言 Whisper tiny/base 架构，16 kHz 单声道 WAV、最长 30 秒、FP32、纯 C++ 转写；[模型准备、运行与验证范围](docs/whisper.md) |
 
 Qwen 的 `--fp8-format e4m3|e5m2` 导出使用混合精度：主要线性投影的权重、输入和结果使用 FP8；embedding/共享输出头、深度卷积权重及小型 a/b 循环控制投影保留原始 BF16 权重和接口。残差、MLP 激活与最终 logits 使用 BF16，循环状态更新与归一化规约使用 FP32。此前未保留这些权重的 FP8 模型需要重新导出，例如：
 
@@ -296,7 +297,7 @@ build-cpu/bin/yolov5_benchmark_demo \
 
 该入口在计时前加载模型并解码图片，循环调用 `RunPreparedImage`；测量包含图像预处理、推理和检测后处理，不含模型加载、文件读图与结果图片保存。纯执行图耗时需要结合节点 profiling 和其他测量单独分析。
 
-单次诊断可在 `yolov5_demo` 或分类示例中添加 `--profile`，查看节点与算子耗时。性能比较应固定模型、输入形状、精度、线程配置和硬件环境，并区分首次运行、预热后运行与端到端耗时。
+单次诊断可在 `yolov5_demo` 或分类示例中添加 `--profile`，查看节点与算子耗时。`qwen_demo --debug` 会在每轮推理后按模型层输出全部算子的调用次数及总、平均、最小/最大耗时，包含 prefill 和 decode；用法和计时范围见 [Qwen 算子耗时诊断](docs/qwen_low_bit_quantization.md)。性能比较应固定模型、输入形状、精度、线程配置和硬件环境，并区分首次运行、预热后运行与端到端耗时。
 
 ### 内存复用示例
 

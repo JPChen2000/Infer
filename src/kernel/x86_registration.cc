@@ -704,6 +704,9 @@ void EnsureX86SliceKernelsRegistered() {
         KernelDispatcher::instance().registerKernel(
             DeviceType::X86, DataType::FP16, "Slice",
             []() { return std::make_unique<SliceKernel<DeviceType::X86, DataType::FP16>>(); });
+        KernelDispatcher::instance().registerKernel(
+            DeviceType::X86, DataType::BF16, "Slice",
+            []() { return std::make_unique<SliceKernel<DeviceType::X86, DataType::BF16>>(); });
         return true;
     }();
     (void)registered;

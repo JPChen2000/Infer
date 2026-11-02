@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "util/timer.h"
+#include "util/cpu_features.h"
 
 namespace feather {
 namespace kernel {
@@ -15,7 +16,7 @@ template <>
 int32_t QwenGatedDeltaSequenceKernel<DeviceType::COMMON, DataType::FP32>::compute() {
     AutoTimer timer("Common::QwenGatedDeltaSequence::FP32");
     auto* p = ParamAs<operators::QwenGatedDeltaSequenceParam>();
-    if (!operators::qwen_sequence_detail::Validate(p, true)) return -1;
+    if (!operators::qwen_sequence_detail::Validate(p, true) || p->inplace_state) return -1;
     const int64_t sequence = p->k->dims()[1], heads = p->state->dims()[1];
     const int64_t key = p->state->dims()[2], value = p->state->dims()[3];
     const float* initial_state = p->state->data<float>();
@@ -68,6 +69,19 @@ void EnsureCommonQwenGatedDeltaSequenceKernelsRegistered() {
 
 void EnsureQwenGatedDeltaSequenceKernelsRegistered() {
     EnsureCommonQwenGatedDeltaSequenceKernelsRegistered();
+#ifdef FEATHER_WITH_X86
+    // This registration unit is built without AVX flags.
+    if (HostSupportsX86Kernels()) {
+        static const bool registered = [] {
+            KernelDispatcher::instance().registerKernel(DeviceType::X86, DataType::FP32,
+                "QwenGatedDeltaSequence", [] {
+                    return std::make_unique<QwenGatedDeltaSequenceKernel<DeviceType::X86, DataType::FP32>>();
+                });
+            return true;
+        }();
+        (void)registered;
+    }
+#endif
 #ifdef FEATHER_WITH_CUDA
     EnsureCudaQwenGatedDeltaSequenceKernelsRegistered();
 #endif

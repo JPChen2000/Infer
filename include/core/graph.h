@@ -88,6 +88,11 @@ class RuntimeGraph {
     Status CheckStatus() const;
     int32_t Run();
     Status RunStatus();
+    // Optionally omit one unused graph output's leaf producer. The producer
+    // must have exactly that output, no consumers and no declared effects.
+    // All other nodes still execute. The omitted output is unreadable until
+    // a full run: arena storage may be reused by earlier intermediates.
+    Status RunStatus(const std::string& unused_terminal_output);
     // After Finalize, only compatible external inputs can be rebound. Their
     // Tensor identity stays stable because compiled kernels retain that object.
     int32_t SetTensor(const std::string& name, std::shared_ptr<Tensor> tensor);
@@ -121,8 +126,8 @@ class RuntimeGraph {
     void RecordStateStorageSwap(const Tensor& first, const Tensor& second);
     int32_t BuildDependencies();
     void ResetPendingDependencies();
-    int32_t RunSerial();
-    int32_t RunNode(size_t index);
+    int32_t RunSerial(size_t omitted_node);
+    int32_t RunNode(size_t index, size_t omitted_node);
     int32_t PrepareNodeForRun(const RuntimeNode& node);
     int32_t FinalizeNodeRun(const RuntimeNode& node, int32_t status);
     void ResetRemainingUses();
@@ -135,7 +140,11 @@ class RuntimeGraph {
     std::unordered_map<std::string, size_t> node_index_by_name_;
     std::unordered_map<std::string, ValueId> value_id_by_name_;
     std::vector<std::string> value_name_by_id_;
-    std::unordered_map<ValueId, size_t> remaining_uses_;
+    // Value IDs are dense. Cache topology and initial liveness at finalization
+    // so a serial decode only resets counters and walks its execution order.
+    std::vector<size_t> initial_uses_;
+    std::vector<size_t> remaining_uses_;
+    std::vector<size_t> serial_order_;
     std::unordered_set<std::string> output_names_;
     std::unordered_set<const Tensor*> output_tensor_ptrs_;
     size_t worker_count_{1};

@@ -163,6 +163,7 @@ int32_t QwenRunner::ReserveContextInternal(int64_t capacity) {
         // Commit the complete request allocation and every plan together. Each
         // plan's borrowed state reference follows its heap allocation across
         // this swap. Old captures retire before the old state is destroyed.
+        auto profile_records = RuntimeProfileRecords();
         replacement->decode_->tokens_processed = decode_->tokens_processed;
         replacement->decode_->revision = decode_->revision;
         replacement->decode_->invalid = decode_->invalid;
@@ -173,6 +174,7 @@ int32_t QwenRunner::ReserveContextInternal(int64_t capacity) {
         swap(prefill_plan_, replacement->prefill_plan_);
         swap(sequence_plans_, replacement->sequence_plans_);
         swap(last_build_summary_, replacement->last_build_summary_);
+        retired_profile_records_.swap(profile_records);
         diagnostic_outputs_ready_ = false;
         ++context_growth_count_;
         last_error_.clear();

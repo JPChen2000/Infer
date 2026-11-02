@@ -18,6 +18,7 @@ from qwen_fp8_calibration import load_calibration
 from export_qwen35_model import (
     QwenBuilder, SequenceDimension, BF16, FP32, INT64, FP8E4M3, FP8E5M2,
     DEFAULT_MODEL_DIR, QWEN_PRECISION_POLICY, resolve_shard, fp8_format_name,
+    BLOCK_QUANT_FORMATS,
 )
 
 
@@ -221,7 +222,7 @@ class OptimizedQwenBuilder(QwenBuilder):
 
     def write_fth(self, path):
         self.validate_precision_policy()
-        precision = fp8_format_name(self.fp8_dtype) if self.fp8_dtype else "bf16"
+        precision = self.weight_quant or (fp8_format_name(self.fp8_dtype) if self.fp8_dtype else "bf16")
         self.g.write_fth(path, f"qwen3.5-0.8b_unified_{precision}_cached")
 
 
@@ -234,8 +235,12 @@ def main():
     parser.add_argument("--fp8-activation-amax", type=float, default=96.0)
     parser.add_argument("--fp8-calibration", type=Path)
     parser.add_argument("--fp8-keep-bf16", action="append", default=[], metavar="CHECKPOINT_KEY_GLOB")
+    parser.add_argument("--weight-quant", choices=BLOCK_QUANT_FORMATS,
+                        help="Block-quantize Qwen linear projection weights as Q8_0 or Q4_K.")
     parser.add_argument("--output-fth", type=Path, required=True)
     args = parser.parse_args()
+    if args.weight_quant and (args.fp8_format or args.fp8_calibration or args.fp8_keep_bf16):
+        parser.error("--weight-quant cannot be combined with FP8 options")
     if not 1 <= args.prefill_chunk <= args.max_context:
         parser.error("prefill chunk must be between 1 and context capacity")
     shard = resolve_shard(args.model_dir)
@@ -250,6 +255,7 @@ def main():
         parser.error("calibration checkpoint hash does not match")
     digest.update((args.model_dir / "config.json").read_bytes())
     digest.update(json.dumps({"execution_version": 2, "fp8_format": args.fp8_format,
+                              "weight_quant": args.weight_quant,
                               "precision_policy": QWEN_PRECISION_POLICY,
                               "fp8_activation_amax": args.fp8_activation_amax,
                               "calibration": calibration,
@@ -259,6 +265,7 @@ def main():
         builder = OptimizedQwenBuilder(args.model_dir, args.max_context, fp8_dtype=fp8,
                                        fp8_activation_amax=args.fp8_activation_amax,
                                        fp8_calibration=calibration, fp8_keep_bf16=args.fp8_keep_bf16,
+                                       weight_quant=args.weight_quant,
                                        sequence=1, prefill_chunk=args.prefill_chunk,
                                        weights_id=digest.hexdigest())
         builder.source = source

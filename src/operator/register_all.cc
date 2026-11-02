@@ -69,6 +69,7 @@ void EnsureQwenGatedDeltaSequenceOperatorsRegistered();
 void EnsureQwenGemmArgmaxOperatorRegistered();
 void EnsureQwenDepthwiseConvStateOperatorRegistered();
 void EnsureQwenRmsNormOperatorRegistered();
+void EnsureQwenFusedOperatorsRegistered();
 void EnsureYoloDecodeOperatorRegistered();
 void EnsureYoloSelectionOperatorsRegistered();
 void EnsureConvTransposeOperatorRegistered();
@@ -76,6 +77,7 @@ void EnsureNonMaxSuppressionOperatorRegistered();
 void EnsureNormalizationOperatorsRegistered();
 void EnsureCachedAttentionOperatorRegistered();
 void EnsureScaledDotProductAttentionOperatorRegistered();
+void EnsureBlockQuantizedLinearOperatorRegistered();
 
 void RegisterBuiltinOperators() {
     EnsureAddOperatorRegistered();
@@ -129,6 +131,7 @@ void RegisterBuiltinOperators() {
     EnsureQwenGemmArgmaxOperatorRegistered();
     EnsureQwenDepthwiseConvStateOperatorRegistered();
     EnsureQwenRmsNormOperatorRegistered();
+    EnsureQwenFusedOperatorsRegistered();
     EnsureYoloDecodeOperatorRegistered();
     EnsureYoloSelectionOperatorsRegistered();
     EnsureConvTransposeOperatorRegistered();
@@ -136,6 +139,7 @@ void RegisterBuiltinOperators() {
     EnsureNormalizationOperatorsRegistered();
     EnsureCachedAttentionOperatorRegistered();
     EnsureScaledDotProductAttentionOperatorRegistered();
+    EnsureBlockQuantizedLinearOperatorRegistered();
 }
 
 void EnsureBuiltinOperatorsRegistered() { RegisterBuiltinOperators(); }

@@ -17,6 +17,7 @@
 #include "src/kernel/qwen_gated_delta_sequence.h"
 #include "src/operator/params.h"
 #include "src/operator/qwen_gated_delta_sequence_op.h"
+#include "util/cpu_features.h"
 
 namespace {
 using namespace feather;
@@ -67,6 +68,7 @@ class QwenGatedDeltaSequenceTest : public testing::TestWithParam<DeviceType> {
     void SetUp() override {
         kernel::EnsureQwenGatedDeltaKernelsRegistered();
         kernel::EnsureQwenGatedDeltaSequenceKernelsRegistered();
+        if (GetParam() == DeviceType::X86 && !HostSupportsX86Kernels()) GTEST_SKIP();
 #ifdef FEATHER_WITH_CUDA
         if (GetParam() == DeviceType::CUDA) {
             int count = 0;
@@ -155,6 +157,55 @@ TEST_P(QwenGatedDeltaSequenceTest, RejectsMalformedDescriptorsAndOverlappingBuff
     reject(p);
 }
 
+#ifdef FEATHER_WITH_CUDA
+TEST(QwenGatedDeltaSequenceCudaTest, InplaceStateRejectsAliasedReadInputs) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    kernel::EnsureQwenGatedDeltaSequenceKernelsRegistered();
+    auto compute = KernelDispatcher::instance().create(DeviceType::CUDA, DataType::FP32,
+                                                        "QwenGatedDeltaSequence");
+    ASSERT_NE(compute, nullptr);
+    for (int slot = 0; slot < 5; ++slot) {
+        auto p = Inputs(1, 1, 1, 1);
+        p.inplace_state = true;
+        const std::shared_ptr<Tensor> read_inputs[] = {p.k, p.v, p.beta, p.decay, p.q};
+        read_inputs[slot]->ResetStorage(p.state->storage(), sizeof(float));
+        compute->SetParam(&p);
+        EXPECT_NE(compute->compute(), 0) << "aliased input " << slot;
+    }
+}
+
+TEST(QwenGatedDeltaSequenceCudaTest, InplaceStateMatchesFunctionalKernelAcrossChunksAndTailColumns) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    kernel::EnsureQwenGatedDeltaSequenceKernelsRegistered();
+    for (int64_t sequence : {1, 4, 17}) {
+        auto actual = Inputs(sequence, 2, 7, 513);
+        actual.inplace_state = true;
+        auto expected = Inputs(sequence, 2, 7, 513);
+        auto inplace = KernelDispatcher::instance().create(DeviceType::CUDA, DataType::FP32,
+                                                            "QwenGatedDeltaSequence");
+        auto functional = KernelDispatcher::instance().create(DeviceType::CUDA, DataType::FP32,
+                                                               "QwenGatedDeltaSequence");
+        ASSERT_NE(inplace, nullptr); ASSERT_NE(functional, nullptr);
+        for (int chunk = 0; chunk < 3; ++chunk) {
+            SCOPED_TRACE(testing::Message() << "T=" << sequence << " chunk=" << chunk);
+            inplace->SetParam(&actual); functional->SetParam(&expected);
+            ASSERT_EQ(functional->compute(), 0);
+            ASSERT_EQ(inplace->compute(), 0);
+            for (int64_t i = 0; i < actual.state->numel(); ++i) {
+                EXPECT_FLOAT_EQ(actual.next_state->data<float>()[i], expected.next_state->data<float>()[i]);
+                EXPECT_FLOAT_EQ(actual.state->data<float>()[i], expected.next_state->data<float>()[i]);
+            }
+            for (int64_t i = 0; i < actual.out->numel(); ++i)
+                EXPECT_FLOAT_EQ(actual.out->data<float>()[i], expected.out->data<float>()[i]);
+            expected.state->Assign<float>(std::vector<float>(expected.next_state->data<float>(),
+                expected.next_state->data<float>() + expected.next_state->numel()), expected.state->dims().data());
+        }
+    }
+}
+#endif
+
 TEST_P(QwenGatedDeltaSequenceTest, RejectsUnallocatedOrWrongOutputShapeAndType) {
     auto sequence_kernel = SequenceKernel();
     ASSERT_NE(sequence_kernel, nullptr);
@@ -190,7 +241,37 @@ TEST_P(QwenGatedDeltaSequenceTest, ReadsEachUpdatedStateBeforeAdvancingTime) {
     EXPECT_FLOAT_EQ(p.next_state->data<float>()[0], 0.15625f);
 }
 
-INSTANTIATE_TEST_SUITE_P(CommonAndCuda, QwenGatedDeltaSequenceTest, testing::Values(DeviceType::COMMON
+TEST(QwenGatedDeltaSequenceX86Test, SelectsNativeKernelAndMatchesNonzeroStateWithTailLanes) {
+    if (!HostSupportsX86Kernels()) GTEST_SKIP();
+    kernel::EnsureQwenGatedDeltaSequenceKernelsRegistered();
+    for (const auto& dims : std::vector<std::vector<int64_t>>{
+             {1,16,128,128}, {4,16,128,128}, {3,2,5,513},
+             {2,2,17,31}, {2,2,17,32}, {2,2,17,33}, {2,2,17,63},
+             {2,2,17,64}, {2,2,17,65}, {2,2,17,129}}) {
+        SCOPED_TRACE(dims[0]);
+        auto p=Inputs(dims[0],dims[1],dims[2],dims[3]);
+        auto common_param=p;
+        common_param.next_state=Values(p.state->dims().data());
+        common_param.out=Values(p.out->dims().data());
+        auto common=KernelDispatcher::instance().create(DeviceType::COMMON,DataType::FP32,"QwenGatedDeltaSequence");
+        common->SetParamOwner(std::make_shared<QwenGatedDeltaSequenceParam>(common_param));
+        ASSERT_EQ(common->compute(),0);
+        auto native=KernelDispatcher::instance().create(
+            KernelRequest{DeviceType::X86,DataType::FP32,DataLayout::ND,"QwenGatedDeltaSequence"},
+            KernelFallbackPolicy::kRequireRequested);
+        ASSERT_NE(native,nullptr);
+        native->SetParamOwner(std::make_shared<QwenGatedDeltaSequenceParam>(p));
+        ASSERT_TRUE(KernelBase::FinalizeSelection(&native).ok());
+        EXPECT_EQ(native->device(),DeviceType::X86);
+        ASSERT_EQ(native->compute(),0);
+        for (int64_t i=0;i<p.state->numel();++i)
+            ASSERT_EQ(p.next_state->data<float>()[i],common_param.next_state->data<float>()[i]) << i;
+        for (int64_t i=0;i<p.out->numel();++i)
+            ASSERT_EQ(p.out->data<float>()[i],common_param.out->data<float>()[i]) << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(CommonAndCuda, QwenGatedDeltaSequenceTest, testing::Values(DeviceType::COMMON,DeviceType::X86
 #ifdef FEATHER_WITH_CUDA
     , DeviceType::CUDA
 #endif

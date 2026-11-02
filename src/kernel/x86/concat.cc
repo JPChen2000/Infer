@@ -181,16 +181,47 @@ int32_t ComputeConcatRaw(feather::operators::ConcatParam* param, DataType dtype,
     param->out->set_data_type(dtype);
     T* output = param->out->mutable_data<T>();
     param->out->set_data_type(dtype);
+    // Conv-state concatenation has thousands of outer rows and copies only a
+    // few elements per input. Resolve checked tensor pointers and row sizes
+    // once per invocation, rather than validating each tensor for every row.
+    // Rebuild these descriptors each call so rebinding/resizing remains safe.
+    struct InputBlock {
+        const T* data;
+        int64_t count;
+        int64_t offset;
+    };
+    std::vector<InputBlock> inputs;
+    inputs.reserve(param->inputs.size());
+    int64_t offset = 0;
+    for (const auto& input : param->inputs) {
+        const int64_t count = input->dims()[axis] * inner;
+        inputs.push_back({input->data<T>(), count, offset});
+        offset += count;
+    }
+    const int64_t output_stride = out_axis * inner;
+    if constexpr (sizeof(T) == sizeof(uint16_t)) {
+        if (inputs.size() == 2 && inputs[0].count == 3 && inputs[1].count == 1 &&
+            output_stride == 4 && outer < 65536) {
+            // A three-element conv history plus the current token forms one
+            // eight-byte row. Fixed-size copies avoid two tiny memcpy calls
+            // per channel, preserving bits and reading exactly six/two bytes.
+            for (int64_t row = 0; row < outer; ++row) {
+                uint32_t first;
+                uint16_t third, current;
+                std::memcpy(&first,inputs[0].data + row*3,sizeof(first));
+                std::memcpy(&third,inputs[0].data + row*3+2,sizeof(third));
+                std::memcpy(&current,inputs[1].data + row,sizeof(current));
+                const uint64_t joined = uint64_t(first) | (uint64_t(third) << 32) | (uint64_t(current) << 48);
+                std::memcpy(output + row*4,&joined,sizeof(joined));
+            }
+            return 0;
+        }
+    }
     ParallelForConcat(outer, outer * out_axis * inner, [&](int64_t begin, int64_t end) {
         for (int64_t outer_idx = begin; outer_idx < end; ++outer_idx) {
-            int64_t axis_offset = 0;
-            for (const auto& input : param->inputs) {
-                const int64_t input_axis = input->dims()[axis];
-                const int64_t copy_count = input_axis * inner;
-                const int64_t input_base = outer_idx * copy_count;
-                const int64_t output_base = (outer_idx * out_axis + axis_offset) * inner;
-                copy_fn(input->data<T>() + input_base, output + output_base, copy_count);
-                axis_offset += input_axis;
+            for (const auto& input : inputs) {
+                copy_fn(input.data + outer_idx * input.count,
+                        output + outer_idx * output_stride + input.offset, input.count);
             }
         }
     });

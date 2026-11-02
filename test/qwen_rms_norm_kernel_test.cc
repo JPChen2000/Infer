@@ -20,6 +20,10 @@
 #include <vector>
 
 #include "core/kernel.h"
+#ifdef FEATHER_WITH_CUDA
+#include <cuda_runtime_api.h>
+#include "core/backend.h"
+#endif
 #include "core/tensor.h"
 #include "src/kernel/qwen_rms_norm.h"
 #include "src/operator/params.h"
@@ -113,5 +117,48 @@ TEST(qwen_rms_norm_kernel_test, KeepsFp32OutputForGatedPath) {
                     1.0e-5f);
     }
 }
+
+#ifdef FEATHER_WITH_CUDA
+TEST(qwen_rms_norm_kernel_test, CudaNormalizesAnalyticRowsAcrossReductionTailsAndMixedDtypes) {
+    using namespace feather;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    for (int64_t hidden : {1,17,128,257,1024,3584})
+    for (bool input_bf16 : {false,true}) for (bool weight_bf16 : {false,true}) for (bool output_bf16 : {false,true}) {
+        SCOPED_TRACE(hidden);
+        SCOPED_TRACE(input_bf16);
+        SCOPED_TRACE(weight_bf16);
+        SCOPED_TRACE(output_bf16);
+        auto backend = CreateBackendContext();
+        auto scope = backend->Enter();
+        std::vector<float> values(4*hidden), weights(hidden);
+        const float magnitudes[] = {1.f,2.f,.5f,4.f};
+        for (int64_t r = 0; r < 4; ++r) for (int64_t c = 0; c < hidden; ++c)
+            values[r*hidden+c] = (c%2 ? -1.f : 1.f)*magnitudes[r];
+        for (int64_t c = 0; c < hidden; ++c) weights[c] = .125f*(c%9-4);
+        operators::QwenRmsNormParam param;
+        param.input = input_bf16 ? MakeBf16(values,{4,hidden}) : MakeFp32(values,{4,hidden});
+        param.weight = weight_bf16 ? MakeBf16(weights,{hidden}) : MakeFp32(weights,{hidden});
+        param.epsilon = MakeFp32({0.f},{1});
+        param.out = output_bf16 ? MakeBf16(std::vector<float>(4*hidden),{4,hidden})
+                                : MakeFp32(std::vector<float>(4*hidden),{4,hidden});
+        param.weight_offset = 1.f;
+        KernelRequest request{DeviceType::CUDA,param.input->data_type(),DataLayout::ND,"QwenRmsNorm",
+                              {param.input,param.weight,param.epsilon,param.out}};
+        auto native = KernelDispatcher::instance().create(request,KernelFallbackPolicy::kRequireRequested);
+        ASSERT_NE(native,nullptr);
+        native->SetParamOwner(std::make_shared<operators::QwenRmsNormParam>(param));
+        ASSERT_TRUE(KernelBase::FinalizeSelection(&native).ok());
+        ASSERT_EQ(native->device(),DeviceType::CUDA);
+        ASSERT_EQ(native->compute(),0);
+        for (int64_t r = 0; r < 4; ++r) for (int64_t c = 0; c < hidden; ++c) {
+            const float expected = (c%2 ? -1.f : 1.f)*(weights[c]+1.f);
+            const float actual = output_bf16 ? BFloat16ToFloat(param.out->data<BFloat16>()[r*hidden+c].bits)
+                                             : param.out->data<float>()[r*hidden+c];
+            ASSERT_FLOAT_EQ(actual,expected) << r << ',' << c;
+        }
+    }
+}
+#endif
 
 }  // namespace

@@ -24,6 +24,7 @@
 #include "pass/qwen_matmul_add_fusion_pass.h"
 #include "pass/qwen_gemm_argmax_fusion_pass.h"
 #include "pass/qwen_rms_norm_fusion_pass.h"
+#include "pass/qwen_cuda_fusion_pass.h"
 #include "pass/qwen_state_output_alias_pass.h"
 #include "pass/no_op_elimination_pass.h"
 #include "pass/resize_concat_fusion_pass.h"
@@ -86,6 +87,7 @@ std::shared_ptr<PassManager> CreateQwenPassManager(bool fuse_logits_argmax) {
     manager->AddPass(std::make_unique<QwenGatedDeltaFusionPass>());
     manager->AddPass(std::make_unique<QwenDepthwiseConvFusionPass>());
     manager->AddPass(std::make_unique<QwenRmsNormFusionPass>());
+    manager->AddPass(std::make_unique<QwenCudaFusionPass>());
     manager->AddPass(std::make_unique<IdentityEliminationPass>());
     manager->AddPass(std::make_unique<ReshapeChainEliminationPass>());
     manager->AddPass(std::make_unique<NoOpEliminationPass>());

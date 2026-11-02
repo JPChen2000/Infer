@@ -526,6 +526,7 @@ TEST(qwen_chat_session_test, CliRejectsMalformedNumbersWithoutThrowing) {
 }
 
 TEST(qwen_chat_session_test, CliAcceptsContextSizeAndLegacyAlias) {
+    EXPECT_EQ(RunDemoWithArguments({"qwen_demo", "--debug", "--help"}), 0);
     EXPECT_EQ(RunDemoWithArguments({"qwen_demo", "--context-size", "128", "--help"}), 0);
     EXPECT_EQ(RunDemoWithArguments({"qwen_demo", "--max-context", "128", "--help"}), 0);
     EXPECT_EQ(RunDemoWithArguments({"qwen_demo", "--max-new-tokens", "-1", "--help"}), 0);

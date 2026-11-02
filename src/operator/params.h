@@ -19,6 +19,7 @@
 #include <limits>
 
 #include "core/tensor.h"
+#include "src/quant/block_quantization.h"
 
 namespace feather {
 namespace operators {
@@ -146,6 +147,21 @@ struct MatMulParam : ParamBase {
         visit(a);
         visit(b);
         visit(out);
+    }
+};
+
+// Qwen low-bit linear projection. The weight tensor contains physical UINT8
+// block bytes; k/n retain the logical matrix dimensions.
+struct BlockQuantizedLinearParam : ParamBase {
+    std::shared_ptr<Tensor> input;
+    std::shared_ptr<Tensor> weight;
+    std::shared_ptr<Tensor> bias;
+    std::shared_ptr<Tensor> out;
+    quant::BlockQuantFormat format{quant::BlockQuantFormat::kQ8_0};
+    int64_t k{0};
+    int64_t n{0};
+    template <typename Visitor> void VisitTensors(Visitor&& visit) {
+        visit(input); visit(weight); visit(bias); visit(out);
     }
 };
 

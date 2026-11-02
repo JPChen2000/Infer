@@ -195,6 +195,48 @@ TEST(architecture_boundaries_test, WholeTensorRelayDeclarationsExcludeViews) {
     EXPECT_EQ(WholeTensorAliasSource(GetOperatorSemantics("Identity"), {"x"}, {"y"}, "y"), "x");
     EXPECT_TRUE(WholeTensorAliasSource(GetOperatorSemantics("Reshape"), {"x", "shape"}, {"y"}, "y").empty());
 }
+
+TEST(architecture_boundaries_test, TerminalOutputOmissionRejectsDeclaredStateEffectsBeforeExecution) {
+    OperatorSemantics semantics;
+    semantics.serial_execution = true;
+    semantics.mutable_inputs = {0};
+    semantics.external_inputs = {0};
+    semantics.exclusive_inputs = {0};
+    RegisterRelay("EffectfulLeafForOmission", "ReLU", semantics);
+    model::ModelDesc model;
+    model.graph.inputs = {"x"};
+    model.graph.outputs = {"out"};
+    for (const auto* name : {"x", "out"}) {
+        model::ValueDesc value;
+        value.tensor.name = name;
+        value.tensor.dims = {2,2};
+        value.tensor.data_type = DataType::FP32;
+        model.graph.values.push_back(value);
+    }
+    model::NodeDesc node;
+    node.name = "effectful_leaf";
+    node.op_type = "EffectfulLeafForOmission";
+    node.inputs = {"x"};
+    node.outputs = {"out"};
+    model.graph.nodes.push_back(node);
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::COMMON);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    ASSERT_EQ(graph.SetTensor("x", Data()), 0);
+    ASSERT_TRUE(graph.BuildStatus().ok());
+    std::shared_ptr<const CompiledGraph> compiled;
+    ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    auto& runtime = session->runtime();
+    runtime.SetProfilingEnabled(true);
+    runtime.GetTensor("out")->mutable_data<float>()[0] = -99.0f;
+    EXPECT_FALSE(runtime.RunStatus("out").ok());
+    EXPECT_TRUE(runtime.ProfileSummaries().empty());
+    EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], -99.0f);
+    ASSERT_TRUE(runtime.RunStatus().ok());
+    EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], 1.0f);
+}
 TEST(architecture_boundaries_test, AbsorbedReplacementInstallsItsDeclaredSemantics) {
     OperatorSemantics semantics;
     semantics.serial_execution = true;

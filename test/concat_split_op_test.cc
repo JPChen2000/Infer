@@ -212,6 +212,41 @@ TEST(concat_split_op_test, ConcatRunsOnX86BF16WithVectorTail) {
     }
 }
 
+TEST(concat_split_op_test, Bf16ConvStateConcatPreservesBitsAfterInputAndOutputRebinding) {
+    auto kernel = KernelDispatcher::instance().create(DeviceType::X86, DataType::BF16, "Concat");
+    ASSERT_NE(kernel, nullptr);
+    ConcatParam param{};
+    param.axis = -1;
+    kernel->SetParam(&param);
+    // Exercise decode's 3+1 rows and prefill's larger rows, with an odd outer
+    // count. Rebind every tensor and vary the shape while reusing the kernel.
+    for (int64_t tokens : {1,4,1,2}) {
+        const int64_t channels = 257 + tokens;
+        std::vector<feather::BFloat16> state(channels * 3), incoming(channels * tokens);
+        for (size_t i = 0; i < state.size(); ++i)
+            state[i].bits = static_cast<uint16_t>(i * 79 + tokens * 17);
+        for (size_t i = 0; i < incoming.size(); ++i)
+            incoming[i].bits = static_cast<uint16_t>(i * 131 + tokens * 47);
+        auto lhs = std::make_shared<Tensor>();
+        auto rhs = std::make_shared<Tensor>();
+        lhs->Assign<feather::BFloat16>(state,{1,channels,3});
+        rhs->Assign<feather::BFloat16>(incoming,{1,channels,tokens});
+        param.inputs = {lhs,rhs};
+        param.out = std::make_shared<Tensor>();
+        feather::operators::ConcatOp op("conv_state_concat",param);
+        ASSERT_EQ(op.InferOutputShapes(),0);
+        ASSERT_EQ(kernel->compute(),0);
+        ASSERT_EQ(param.out->data_type(),DataType::BF16);
+        const auto* actual = param.out->data<feather::BFloat16>();
+        for (int64_t c = 0; c < channels; ++c) {
+            for (int j = 0; j < 3; ++j)
+                EXPECT_EQ(actual[c*(3+tokens)+j].bits,state[c*3+j].bits);
+            for (int64_t j = 0; j < tokens; ++j)
+                EXPECT_EQ(actual[c*(3+tokens)+3+j].bits,incoming[c*tokens+j].bits);
+        }
+    }
+}
+
 TEST(concat_split_op_test, SplitRunsOnX86BF16WithVectorTail) {
     std::vector<feather::BFloat16> values;
     for (int64_t row = 0; row < 2; ++row) {

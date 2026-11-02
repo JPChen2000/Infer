@@ -159,6 +159,7 @@ set(SRC "src/core/memory.cc"
     "src/core/dim.cc"
     "src/core/tensor.cc"
     "src/quant/static_quantizer.cc"
+    "src/quant/block_quantization.cc"
     "src/core/graph.cc"
     "src/core/operator_semantics.cc"
     "src/core/graph_lowering.cc"
@@ -173,6 +174,7 @@ set(SRC "src/core/memory.cc"
     "src/pass/qwen_matmul_add_fusion_pass.cc"
     "src/pass/qwen_gemm_argmax_fusion_pass.cc"
     "src/pass/qwen_rms_norm_fusion_pass.cc"
+    "src/pass/qwen_cuda_fusion_pass.cc"
     "src/pass/qwen_state_output_alias_pass.cc"
     "src/pass/no_op_elimination_pass.cc"
     "src/pass/resize_concat_fusion_pass.cc"
@@ -227,6 +229,7 @@ set(SRC "src/core/memory.cc"
     "src/operator/normalization_ops.cc"
     "src/operator/cached_attention_op.cc"
     "src/operator/scaled_dot_product_attention_op.cc"
+    "src/operator/block_quantized_linear_op.cc"
     "src/operator/equal_op.cc"
     "src/operator/sqrt_op.cc"
     "src/operator/sub_op.cc"
@@ -240,6 +243,7 @@ set(SRC "src/core/memory.cc"
     "src/operator/qwen_gemm_argmax_op.cc"
     "src/operator/qwen_depthwise_conv_op.cc"
     "src/operator/qwen_rms_norm_op.cc"
+    "src/operator/qwen_fused_ops.cc"
     "src/operator/yolo_decode_op.cc"
     "src/kernel/common/add.cc"
     "src/kernel/common/batch_normalization.cc"
@@ -258,6 +262,7 @@ set(SRC "src/core/memory.cc"
     "src/kernel/common/gemm.cc"
     "src/kernel/common/identity.cc"
     "src/kernel/common/matmul.cc"
+    "src/kernel/common/block_quantized_linear.cc"
     "src/kernel/common/mul.cc"
     "src/kernel/common/pool.cc"
     "src/kernel/common/pow.cc"
@@ -304,6 +309,7 @@ set(SRC "src/core/memory.cc"
     "src/kernel/common/fp8.cc"
     "src/kernel/x86/add.cc"
     "src/kernel/x86/batch_normalization.cc"
+    "src/kernel/x86/block_quantized_linear.cc"
     "src/kernel/x86/cast.cc"
     "src/kernel/x86/concat.cc"
     "src/kernel/x86/conv2d.cc"
@@ -341,6 +347,7 @@ set(SRC "src/core/memory.cc"
     "src/kernel/x86/sub.cc"
     "src/kernel/x86/transpose.cc"
     "src/kernel/x86/qwen_gated_delta.cc"
+    "src/kernel/x86/qwen_gated_delta_sequence.cc"
     "src/kernel/x86/qwen_gemm_argmax.cc"
     "src/kernel/x86/qwen_depthwise_conv.cc"
     "src/kernel/x86/qwen_rms_norm.cc"
@@ -355,6 +362,7 @@ set(SRC "src/core/memory.cc"
     "src/demo/qwen_context.cc"
     "src/demo/qwen_sequence.cc"
     "src/demo/qwen_demo.cc"
+    "src/demo/qwen_profile.cc"
     "src/demo/qwen_runner.cc"
     "src/demo/qwen_runner_growth.cc"
     "src/demo/qwen_tokenizer.cc"
@@ -387,6 +395,7 @@ set(CUDA_SRC
     src/kernel/cuda/int8_fused.cu
     "src/kernel/cuda/flatten.cu"
     "src/kernel/cuda/gemm.cu"
+    "src/kernel/cuda/block_quantized_linear.cu"
     "src/kernel/cuda/global_average_pool.cu"
     "src/kernel/cuda/identity.cu"
     "src/kernel/cuda/matmul.cu"
@@ -421,6 +430,7 @@ set(CUDA_SRC
     "src/kernel/cuda/tanh.cu"
     "src/kernel/cuda/yolo_decode.cu"
     "src/kernel/cuda/qwen_rms_norm.cu"
+    "src/kernel/cuda/qwen_fused.cu"
     "src/kernel/cuda/qwen_depthwise_conv.cu"
     "src/kernel/cuda/qwen_gated_delta.cu"
     "src/kernel/cuda/qwen_gated_delta_sequence.cu"
@@ -531,6 +541,15 @@ add_executable(flux2_component_probe tools/flux2_component_probe.cc)
 target_link_libraries(flux2_component_probe PRIVATE infer)
 add_executable(flux2_demo demo/flux2_infer_demo.cc)
 target_link_libraries(flux2_demo PRIVATE infer)
+add_library(infer_whisper_demo STATIC
+    demo/whisper_audio.cc
+    demo/whisper_tokenizer.cc
+    demo/whisper_runner.cc)
+target_link_libraries(infer_whisper_demo PUBLIC infer)
+add_executable(whisper_demo demo/whisper_infer_demo.cc)
+target_link_libraries(whisper_demo PRIVATE infer_whisper_demo)
+add_executable(whisper_probe tools/whisper_probe.cc)
+target_link_libraries(whisper_probe PRIVATE infer_whisper_demo)
 if (FEATHER_ENABLE_X86)
     add_executable(x86_conv_benchmark_demo demo/x86_conv_benchmark_demo.cc)
 endif()
@@ -560,6 +579,7 @@ endif()
 set_source_files_properties(
     src/kernel/x86/add.cc
     src/kernel/x86/batch_normalization.cc
+    src/kernel/x86/block_quantized_linear.cc
     src/kernel/x86/cast.cc
     src/kernel/x86/concat.cc
     src/kernel/x86/conv2d.cc
@@ -596,11 +616,13 @@ set_source_files_properties(
     src/kernel/x86/sub.cc
     src/kernel/x86/transpose.cc
     src/kernel/x86/qwen_gated_delta.cc
+    src/kernel/x86/qwen_gated_delta_sequence.cc
     src/kernel/x86/qwen_depthwise_conv.cc
     src/kernel/x86/qwen_rms_norm.cc
     src/kernel/x86/yolo_decode.cc
    src/kernel/x86/fp8.cc
    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+set_property(SOURCE src/kernel/x86/qwen_gated_delta_sequence.cc APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
 
 # The INT8 X86 convolution has an AVX2 microkernel. Keep the ISA requirement
 # local to this source so the rest of the backend retains its existing build
@@ -638,6 +660,10 @@ target_include_directories(x86_conv_benchmark_demo PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(x86_conv_benchmark_demo infer CONAN_PKG::benchmark)
 endif()
 if (FEATHER_ENABLE_X86)
+add_executable(block_quantized_linear_benchmark tools/block_quantized_linear_benchmark.cc)
+target_include_directories(block_quantized_linear_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(block_quantized_linear_benchmark infer)
 target_include_directories(x86_linear_benchmark_demo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(x86_linear_benchmark_demo infer CONAN_PKG::benchmark)
@@ -668,7 +694,7 @@ if (BUILD_UNITTEST)
     add_executable(unit_tests ${TESTS})
     target_include_directories(unit_tests PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(unit_tests infer CONAN_PKG::gtest)
+    target_link_libraries(unit_tests infer infer_whisper_demo CONAN_PKG::gtest)
     enable_testing()
     add_test(NAME infer_unit_tests COMMAND unit_tests)
     set_tests_properties(infer_unit_tests PROPERTIES

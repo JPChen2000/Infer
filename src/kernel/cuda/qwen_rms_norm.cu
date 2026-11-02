@@ -89,13 +89,23 @@ __global__ void QwenRmsNormKernelCuda(const InputT* input, const WeightT* weight
     }
     partial[lane] = sum_square;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (lane < stride) {
-            partial[lane] += partial[lane + stride];
-        }
-        __syncthreads();
+    static_assert(cuda_detail::kCudaThreads == 256, "RMS reduction tree assumes eight warps");
+    if (lane < 32) {
+        // Preserve the original 128/64/32 addition tree, then perform the
+        // remaining 16/8/4/2/1 stages within a warp. Only two block barriers
+        // are needed, and every thread retains its original accumulation.
+        float a = partial[lane]+partial[lane+128];
+        float b = partial[lane+32]+partial[lane+160];
+        const float c = partial[lane+64]+partial[lane+192];
+        const float d = partial[lane+96]+partial[lane+224];
+        a += c;
+        b += d;
+        a += b;
+        for (int delta = 16; delta; delta /= 2) a += __shfl_down_sync(0xffffffffu,a,delta);
+        if (lane == 0) partial[0] = rsqrtf(a/static_cast<float>(hidden)+epsilon);
     }
-    const float inverse_rms = rsqrtf(partial[0] / static_cast<float>(hidden) + epsilon);
+    __syncthreads();
+    const float inverse_rms = partial[0];
     for (int64_t column = lane; column < hidden; column += blockDim.x) {
         const float value = cuda_detail::ReadDevice(input, row_offset + column);
         const float scale = cuda_detail::ReadDevice(weight, column) + weight_offset;

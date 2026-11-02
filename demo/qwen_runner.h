@@ -30,6 +30,7 @@
 #include "core/static_graph.h"
 #include "core/stateful_session.h"
 #include "model/model_io.h"
+#include "demo/qwen_profile.h"
 
 #ifdef FEATHER_WITH_CUDA
 #include <cuda_runtime_api.h>
@@ -133,6 +134,8 @@ class QwenRunner {
     int64_t CudaGraphLaunchCount() const;
     void SetRuntimeProfilingEnabled(bool enabled);
     const std::vector<RuntimeProfileSummary>& RuntimeProfileSummaries() const;
+    // Full snapshots across all sequence plans, including retired context sizes.
+    std::vector<QwenProfileRecord> RuntimeProfileRecords() const;
 
    private:
     class OperationGuard {
@@ -158,7 +161,7 @@ class QwenRunner {
                          std::shared_ptr<const internal::QwenModelResources> resources = nullptr,
                          const internal::QwenExecutionPlan* weight_owner = nullptr);
     int32_t RunPrompt(const std::vector<int64_t>& token_ids, const std::function<bool()>& should_cancel,
-                      int64_t* next_token_id);
+                      int64_t* next_token_id, bool read_logits = true);
     void RefreshRunSummary();
     internal::QwenExecutionPlan* GetSequencePlan(int64_t sequence);
     int32_t EnsureContext(int64_t required);
@@ -166,7 +169,7 @@ class QwenRunner {
                          const std::vector<int64_t>& stop_token_ids,
                          const std::function<void(int64_t)>& on_token,
                          std::vector<int64_t>* generated_tokens);
-    int32_t RunToken(int64_t token_id, int64_t* next_token_id);
+    int32_t RunToken(int64_t token_id, int64_t* next_token_id, bool read_logits = true);
     RuntimeGraph& Runtime();
     const RuntimeGraph& Runtime() const;
     // Destruction order retires captures/sessions before request state/mappings.
@@ -176,6 +179,7 @@ class QwenRunner {
     std::unique_ptr<internal::QwenExecutionPlan> decode_plan_;
     std::unique_ptr<internal::QwenExecutionPlan> prefill_plan_;
     std::map<int64_t, std::unique_ptr<internal::QwenExecutionPlan>> sequence_plans_;
+    std::vector<QwenProfileRecord> retired_profile_records_;
     std::string model_path_;
     QwenLoadOptions load_options_;
     mutable bool operation_active_{false};

@@ -54,8 +54,15 @@ int32_t QwenGatedDeltaSequenceKernel<DeviceType::CUDA, DataType::FP32>::compute(
         cuda_detail::CopyTensorToDevice(p->beta.get(), &beta) != 0 ||
         cuda_detail::CopyTensorToDevice(p->decay.get(), &decay) != 0 ||
         cuda_detail::CopyTensorToDevice(p->q.get(), &q) != 0 ||
-        cuda_detail::AllocateTensorOnDevice(p->next_state.get(), &next_state) != 0 ||
         cuda_detail::AllocateTensorOnDevice(p->out.get(), &out) != 0) return -1;
+    if (p->inplace_state) {
+        // Each thread reads and writes only its own value columns. The first
+        // pass finishes the entire column reduction before overwriting it;
+        // no other thread or head needs those old values.
+        if (cuda_detail::AllocateTensorOnDevice(p->state.get(), &next_state) != 0 ||
+            cuda_detail::AliasTensorDeviceStorage(p->state.get(), p->next_state.get(),
+                                                next_state.count() * sizeof(float)) != 0) return -1;
+    } else if (cuda_detail::AllocateTensorOnDevice(p->next_state.get(), &next_state) != 0) return -1;
     QwenGatedDeltaSequenceCuda<<<static_cast<int>(heads), cuda_detail::kCudaThreads, 0,
                                 cuda_detail::InferenceStream()>>>(
         state.get(), k.get(), v.get(), beta.get(), decay.get(), q.get(), next_state.get(), out.get(),
@@ -64,6 +71,7 @@ int32_t QwenGatedDeltaSequenceKernel<DeviceType::CUDA, DataType::FP32>::compute(
     // Runtime execution defers host synchronization, retaining both outputs in
     // the shared CUDA context for following operators and captured execution.
     if (cuda_detail::CopyDeviceToTensor(&next_state, p->next_state.get()) != 0) return -1;
+    if (p->inplace_state && cuda_detail::CopyDeviceToTensor(&next_state, p->state.get()) != 0) return -1;
     return cuda_detail::CopyDeviceToTensor(&out, p->out.get());
 }
 

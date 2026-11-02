@@ -179,6 +179,16 @@ int32_t SliceKernel<DeviceType::X86, DataType::FP16>::compute() {
     return ComputeSliceRaw<uint16_t>(param, DataType::FP16);
 }
 
+template <>
+int32_t SliceKernel<DeviceType::X86, DataType::BF16>::compute() {
+    AutoTimer timer("X86::Slice::BF16");
+    auto* param = ParamAs<feather::operators::SliceParam>();
+    if (!param || !param->input || !param->out || param->input->data_type() != DataType::BF16) return -1;
+    // Slice is a byte-preserving copy, including BF16 NaN payloads. Reuse the
+    // contiguous inner-block path instead of converting every element via FP32.
+    return ComputeSliceRaw<uint16_t>(param, DataType::BF16);
+}
+
 
 
 }  // namespace kernel

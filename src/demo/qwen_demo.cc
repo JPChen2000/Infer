@@ -114,7 +114,7 @@ std::string ConsumeUtf8(std::string* pending, bool flush_incomplete) {
 void PrintUsage() {
     std::cerr << "usage: qwen_demo [--model <model.fth>] [--tokenizer <directory>] [--prompt <text>]"
                  " [--system <text>] [--backend host|common|x86|cuda] [--context-size <tokens>] [--max-context <tokens>] [--fp8-weight-cache-mb <MiB>]"
-                 " [--max-new-tokens <tokens|-1>] [--profile]\n";
+                 " [--max-new-tokens <tokens|-1>] [--profile] [--debug]\n";
 }
 
 bool ParseInteger(const std::string& text, int64_t* value) {
@@ -257,6 +257,7 @@ int RunQwenDemo(int argc, char** argv) {
     int64_t requested_context_size = 0;
     int64_t fp8_weight_cache_mb = 256;
     bool profile = false;
+    bool debug = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--model" && index + 1 < argc) {
@@ -295,6 +296,8 @@ int RunQwenDemo(int argc, char** argv) {
             max_new_tokens = static_cast<int>(parsed_budget);
         } else if (argument == "--profile") {
             profile = true;
+        } else if (argument == "--debug") {
+            debug = true;
         } else if (argument == "--help") {
             PrintUsage();
             return 0;
@@ -318,7 +321,7 @@ int RunQwenDemo(int argc, char** argv) {
         std::cerr << "failed to load Qwen model: " << runner.LastError() << '\n';
         return 1;
     }
-    runner.SetRuntimeProfilingEnabled(profile);
+    runner.SetRuntimeProfilingEnabled(profile || debug);
     std::cout << "[framework] " << runner.DescribeLastBuild() << '\n';
 
     std::vector<int64_t> system_tokens;
@@ -337,8 +340,9 @@ int RunQwenDemo(int argc, char** argv) {
     QwenChatSession session(&runner, std::move(system_tokens), tokenizer.ImEndTokenId(), newline_tokens,
                             {tokenizer.EndOfTextTokenId(), tokenizer.ImEndTokenId()});
     if (!prompt.empty()) {
-        const int status = RunTurn(prompt, &tokenizer, &runner, &session, max_new_tokens, profile);
-        if (status == 0 && profile) {
+        const int status = RunTurn(prompt, &tokenizer, &runner, &session, max_new_tokens, profile && !debug);
+        if (debug) WriteQwenRuntimeProfile(std::cout, runner.RuntimeProfileRecords());
+        if (status == 0 && profile && !debug) {
             PrintRuntimeProfile(runner, 30);
         }
         return status == 0 ? 0 : 1;
@@ -348,10 +352,16 @@ int RunQwenDemo(int argc, char** argv) {
         if (line.empty()) {
             continue;
         }
-        if (RunTurn(line, &tokenizer, &runner, &session, max_new_tokens, profile) != 0) {
+        if (debug) {
+            runner.SetRuntimeProfilingEnabled(false);
+            runner.SetRuntimeProfilingEnabled(true);
+        }
+        const int status = RunTurn(line, &tokenizer, &runner, &session, max_new_tokens, profile && !debug);
+        if (debug) WriteQwenRuntimeProfile(std::cout, runner.RuntimeProfileRecords());
+        if (status != 0) {
             return 1;
         }
-        if (profile) {
+        if (profile && !debug) {
             PrintRuntimeProfile(runner, 30);
         }
     }

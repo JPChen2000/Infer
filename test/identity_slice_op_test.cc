@@ -25,6 +25,7 @@
 #include "src/kernel/identity.h"
 #include "src/kernel/slice.h"
 #include "util/fp16.h"
+#include "util/cpu_features.h"
 #include "src/operator/identity_op.h"
 #include "src/operator/params.h"
 #include "src/operator/slice_op.h"
@@ -36,6 +37,38 @@ using feather::OpBase;
 using feather::Tensor;
 using feather::operators::SliceParam;
 using feather::operators::UnaryParam;
+
+TEST(identity_slice_op_test, X86Bf16SlicePreservesBitsAndCopiesOuterBlocksNatively) {
+    if (!feather::HostSupportsX86Kernels()) GTEST_SKIP();
+    for (int axis : {0,1,-1}) {
+        SCOPED_TRACE(axis);
+        auto input=std::make_shared<Tensor>();
+        // Include signed zero, subnormals, infinities and NaN payloads: Slice
+        // must copy bits, rather than roundtrip through floating arithmetic.
+        const std::vector<uint16_t> bits={0,0x8000,1,0x807f,0x7f80,0xff80,0x7f81,0x7fc2,
+                                         0x3f80,0xbf80,0x4080,0xc080,0x1234,0xabcd,0x4567,0xcdef};
+        input->Assign<uint16_t>(bits,{2,2,4}); input->set_data_type(DataType::BF16);
+        auto output=std::make_shared<Tensor>();
+        SliceParam p{}; p.input=input; p.out=output; p.axis=axis; p.start=1; p.end=2;
+        feather::operators::SliceOp op("slice_bf16",p);
+        ASSERT_EQ(op.InferOutputShapes(),0);
+        auto native=KernelDispatcher::instance().create(
+            feather::KernelRequest{DeviceType::X86,DataType::BF16,feather::DataLayout::ND,"Slice"},
+            feather::KernelFallbackPolicy::kRequireRequested);
+        ASSERT_NE(native,nullptr);
+        native->SetParamOwner(std::make_shared<SliceParam>(p));
+        ASSERT_TRUE(feather::KernelBase::FinalizeSelection(&native).ok());
+        EXPECT_EQ(native->device(),DeviceType::X86);
+        ASSERT_EQ(native->compute(),0);
+        std::vector<uint16_t> expected;
+        if (axis==0) expected={0x3f80,0xbf80,0x4080,0xc080,0x1234,0xabcd,0x4567,0xcdef};
+        else if (axis==1) expected={0x7f80,0xff80,0x7f81,0x7fc2,0x1234,0xabcd,0x4567,0xcdef};
+        else expected={0x8000,0xff80,0xbf80,0xabcd};
+        EXPECT_EQ(output->data_type(),DataType::BF16);
+        const auto* actual=static_cast<const uint16_t*>(output->raw_data());
+        EXPECT_EQ(std::vector<uint16_t>(actual,actual+expected.size()),expected);
+    }
+}
 
 TEST(identity_slice_op_test, IdentityRunsOnX86) {
     auto input = std::make_shared<Tensor>();

@@ -19,7 +19,8 @@
 The graph represents one token at a time.  Convolution/recurrent states and
 full-attention KV caches are explicit graph values so the C++ runner owns all
 sequence state.  Model-specific modules are expanded into ordinary ONNX
-operators; no Qwen-specific operator is emitted.
+operators. Optional Q8_0/Q4_K weights use Feather's BlockQuantizedLinear
+operator and are exported only to FTH.
 
 FP8 export quantizes bulk linear projections. Original embedding/tied head,
 depthwise convolution and recurrence-control projections retain BF16 weights
@@ -93,6 +94,12 @@ FP8_FORMAT_NAMES = {
     FP8E4M3: "fp8e4m3",
     FP8E5M2: "fp8e5m2",
 }
+
+BLOCK_QUANT_FORMATS = ("q8_0", "q4_k")
+Q8_0_BLOCK_ELEMENTS = 32
+Q8_0_BLOCK_BYTES = 34
+Q4_K_BLOCK_ELEMENTS = 256
+Q4_K_BLOCK_BYTES = 144
 
 
 @dataclass
@@ -187,6 +194,97 @@ def fp8_encode(array, dtype, scale):
             raise ValueError("FP8 model weights must be finite")
         flat_encoded[start:start + chunk.size] = (chunk / float(scale)).astype(FP8_NUMPY_DTYPE[dtype])
     return np.ascontiguousarray(encoded.view(np.uint8))
+
+
+def _round_away_from_zero(value):
+    value = np.asarray(value, dtype=np.float32)
+    return np.where(value >= 0.0, np.floor(value + 0.5), np.ceil(value - 0.5))
+
+
+def q8_0_row_bytes(k):
+    if k <= 0 or k % Q8_0_BLOCK_ELEMENTS:
+        raise ValueError(f"Q8_0 requires K divisible by {Q8_0_BLOCK_ELEMENTS}, got {k}")
+    return (k // Q8_0_BLOCK_ELEMENTS) * Q8_0_BLOCK_BYTES
+
+
+def q4_k_row_bytes(k):
+    if k <= 0 or k % Q4_K_BLOCK_ELEMENTS:
+        raise ValueError(f"Q4_K requires K divisible by {Q4_K_BLOCK_ELEMENTS}, got {k}")
+    return (k // Q4_K_BLOCK_ELEMENTS) * Q4_K_BLOCK_BYTES
+
+
+def _block_weight_matrix(array, block_elements):
+    values = np.asarray(array)
+    if values.ndim != 2 or min(values.shape) <= 0 or values.shape[1] % block_elements:
+        raise ValueError(f"block weights require a nonempty [N,K] with K divisible by {block_elements}")
+    return values
+
+
+def _stored_half(values):
+    with np.errstate(over="ignore", under="ignore"):
+        stored = values.astype("<f2")
+    if not np.all(np.isfinite(stored)):
+        raise ValueError("block scales exceed the FP16 finite range")
+    return stored
+
+
+def q8_0_encode(array):
+    """GGML Q8_0 bytes, chunked to bound temporary FP32 storage."""
+    values = _block_weight_matrix(array, Q8_0_BLOCK_ELEMENTS)
+    rows, k = values.shape
+    row_bytes = q8_0_row_bytes(k)
+    result = np.empty((rows, row_bytes), dtype=np.uint8)
+    blocks = values.reshape(-1, 32)
+    output = result.reshape(-1, 34)
+    for start in range(0, len(blocks), 4096):
+        chunk = np.asarray(blocks[start:start + 4096], dtype=np.float32)
+        if not np.all(np.isfinite(chunk)):
+            raise ValueError("Q8_0 weights must be finite")
+        scale = np.max(np.abs(chunk), axis=1) / np.float32(127.0)
+        stored = _stored_half(scale)
+        quantized = np.divide(chunk, scale[:, None], out=np.zeros_like(chunk), where=scale[:, None] != 0)
+        quantized = np.clip(_round_away_from_zero(quantized), -128, 127).astype(np.int8)
+        target = output[start:start + len(chunk)]
+        target[:, :2] = stored.view(np.uint8).reshape(-1, 2)
+        target[:, 2:] = quantized.view(np.uint8)
+    return result
+
+
+def q4_k_encode(array):
+    """Q4_K min/max baseline; byte layout matches GGML, fitting is simplified."""
+    values = _block_weight_matrix(array, Q4_K_BLOCK_ELEMENTS)
+    rows, k = values.shape
+    result = np.empty((rows, q4_k_row_bytes(k)), dtype=np.uint8)
+    blocks = values.reshape(-1, 8, 32)
+    output = result.reshape(-1, 144)
+    for start in range(0, len(blocks), 4096):
+        chunk = np.asarray(blocks[start:start + 4096], dtype=np.float32)
+        if not np.all(np.isfinite(chunk)):
+            raise ValueError("Q4_K weights must be finite")
+        minimum = np.maximum(-np.min(chunk, axis=2), np.float32(0.0))
+        scales = (np.max(chunk, axis=2) + minimum) / np.float32(15.0)
+        d = np.max(scales, axis=1) / np.float32(63.0)
+        dmin = np.max(minimum, axis=1) / np.float32(63.0)
+        stored_d, stored_min = _stored_half(d), _stored_half(dmin)
+        qs = np.divide(scales, d[:, None], out=np.zeros_like(scales), where=d[:, None] != 0)
+        qm = np.divide(minimum, dmin[:, None], out=np.zeros_like(minimum), where=dmin[:, None] != 0)
+        qs = np.clip(_round_away_from_zero(qs), 0, 63).astype(np.uint8)
+        qm = np.clip(_round_away_from_zero(qm), 0, 63).astype(np.uint8)
+        target = output[start:start + len(chunk)]
+        target[:, :2] = stored_d.view(np.uint8).reshape(-1, 2)
+        target[:, 2:4] = stored_min.view(np.uint8).reshape(-1, 2)
+        target[:, 4:8] = qs[:, :4] | ((qs[:, 4:] >> 4) << 6)
+        target[:, 8:12] = qm[:, :4] | ((qm[:, 4:] >> 4) << 6)
+        target[:, 12:16] = (qs[:, 4:] & 15) | ((qm[:, 4:] & 15) << 4)
+        # Quantize using the scales that the decoder will actually read.
+        scale = stored_d.astype(np.float32)[:, None] * qs
+        offset = stored_min.astype(np.float32)[:, None] * qm
+        levels = np.divide(chunk + offset[:, :, None], scale[:, :, None],
+                           out=np.zeros_like(chunk), where=scale[:, :, None] != 0)
+        levels = np.clip(_round_away_from_zero(levels), 0, 15).astype(np.uint8)
+        packed = levels[:, 0::2] | (levels[:, 1::2] << 4)
+        target[:, 16:] = packed.reshape(-1, 128)
+    return result
 
 
 def fth_align_up(value, alignment=FTH_WEIGHT_ALIGNMENT):
@@ -704,7 +802,7 @@ QWEN_PRECISION_POLICY = "bf16_embedding_conv_recurrence_controls_v1"
 
 class QwenBuilder:
     def __init__(self, model_dir, max_context, fp8_dtype=None, fp8_activation_amax=96.0,
-                 fp8_calibration=None, fp8_keep_bf16=()):
+                 fp8_calibration=None, fp8_keep_bf16=(), weight_quant=None):
         if fp8_dtype is not None and not is_fp8_dtype(fp8_dtype):
             raise ValueError(f"unsupported Qwen FP8 format {fp8_dtype}")
         if fp8_dtype is not None and (
@@ -712,6 +810,11 @@ class QwenBuilder:
             raise ValueError("FP8 activation maximum must be finite and positive")
         self.model_dir = Path(model_dir)
         self.max_context = ContextDimension(max_context)
+        if weight_quant not in (None, *BLOCK_QUANT_FORMATS):
+            raise ValueError(f"unsupported block weight quantization: {weight_quant}")
+        if weight_quant is not None and fp8_dtype is not None:
+            raise ValueError("--weight-quant cannot be combined with --fp8-format")
+        self.weight_quant = weight_quant
         self.fp8_dtype = fp8_dtype
         self.fp8_activation_scale = (
             fp8_scale_for_amax(fp8_dtype, fp8_activation_amax) if fp8_dtype is not None else None
@@ -745,7 +848,8 @@ class QwenBuilder:
         self.g.metadata.update({"qwen.context.version": 1,
                                 "qwen.context.default": int(max_context),
                                 "qwen.context.maximum": context_limit,
-                                "qwen.precision.policy": QWEN_PRECISION_POLICY})
+                                "qwen.precision.policy": QWEN_PRECISION_POLICY,
+                                "qwen.weight.quantization": weight_quant or "none"})
         if fp8_calibration:
             self.g.metadata["qwen.fp8.calibration.sha256"] = hashlib.sha256(
                 json.dumps(fp8_calibration, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -785,6 +889,29 @@ class QwenBuilder:
             lambda key=key, transpose=transpose, force_dtype=force_dtype: self.load_weight(
                 key, transpose=transpose, force_dtype=force_dtype),
             quantization_scale=quantization_scale,
+        )
+
+    def block_quantized_weight(self, key, quant_format):
+        source_slice = self.source.get_slice(key)
+        shape = list(source_slice.get_shape())
+        if len(shape) != 2:
+            raise ValueError(f"block-quantized projection must be rank 2: {key}")
+        rows, k = int(shape[0]), int(shape[1])
+        if str(source_slice.get_dtype()) not in {"BF16", "F32", "FLOAT32"}:
+            raise ValueError(f"unsupported block-quantized source dtype for {key}")
+        row_bytes = q8_0_row_bytes(k) if quant_format == "q8_0" else q4_k_row_bytes(k)
+        name = "weight_" + key.replace(".", "_") + "__" + quant_format
+        if name in self.g.constants:
+            return name
+        self.g.metadata["qwen.weight.quantization." + key] = quant_format
+        return self.g.external_const(
+            name,
+            [rows, row_bytes],
+            FTH_UINT8,
+            lambda key=key, quant_format=quant_format: (
+                q8_0_encode(source_to_numpy(self.source.get_tensor(key)))
+                if quant_format == "q8_0" else q4_k_encode(source_to_numpy(self.source.get_tensor(key)))
+            ),
         )
 
     def fp8_weight_scale(self, key, dtype):
@@ -870,6 +997,15 @@ class QwenBuilder:
         if not preserve_bf16:
             self.projection_keys.add(key)
         kept = any(fnmatch.fnmatchcase(key, pattern) for pattern in self.fp8_keep_bf16)
+        if self.weight_quant is not None and not preserve_bf16 and not kept:
+            x = self.cast(x, BF16, f"{stem}_to_bf16")
+            weight = self.block_quantized_weight(key, self.weight_quant)
+            result = self.g.node(
+                "BlockQuantizedLinear", [x, weight], self.g.fresh(stem), [out_shape], BF16,
+                format=self.weight_quant, K=int(x_shape[-1]), N=int(out_size))
+            self.g.metadata["qwen.projection.input." + key] = x
+            self.g.metadata["qwen.projection.output." + key] = result
+            return result
         if self.fp8_dtype is None or preserve_bf16 or kept:
             # Recurrent math produces FP32 activations; restore the projection
             # interface explicitly before multiplying BF16 checkpoint weights.
@@ -1186,11 +1322,13 @@ class QwenBuilder:
         return g
 
     def make_onnx_model(self):
+        if self.weight_quant:
+            raise ValueError("block quantization currently supports FTH export only")
         return self.g.make_model(self.max_context)
 
     def write_fth(self, path):
         self.validate_precision_policy()
-        precision = "bf16" if self.fp8_dtype is None else fp8_format_name(self.fp8_dtype)
+        precision = self.weight_quant or ("bf16" if self.fp8_dtype is None else fp8_format_name(self.fp8_dtype))
         self.g.write_fth(path, f"qwen3.5-0.8b_decode_{precision}")
 
 
@@ -1219,10 +1357,16 @@ def main():
                         help="Static finite activation bound used to derive per-tensor FP8 scales.")
     parser.add_argument("--fp8-calibration", type=Path)
     parser.add_argument("--fp8-keep-bf16", action="append", default=[], metavar="CHECKPOINT_KEY_GLOB")
+    parser.add_argument("--weight-quant", choices=BLOCK_QUANT_FORMATS,
+                        help="Block-quantize Qwen linear projection weights as Q8_0 or Q4_K.")
     parser.add_argument("--output-fth", type=Path)
     parser.add_argument("--output-onnx", type=Path,
                         help="Optional debug ONNX path. This is not used by FTH export.")
     args = parser.parse_args()
+    if args.weight_quant and (args.fp8_format or args.fp8_calibration or args.fp8_keep_bf16):
+        parser.error("--weight-quant cannot be combined with FP8 options")
+    if args.weight_quant and args.output_onnx:
+        parser.error("--weight-quant currently supports --output-fth only")
     if args.max_context < 2:
         raise ValueError("--max-context must be at least 2")
     if args.fp8_format is not None and (
@@ -1230,7 +1374,7 @@ def main():
         raise ValueError("--fp8-activation-amax must be finite and positive")
     model_dir = args.model_dir.resolve()
     fp8_dtype = {"e4m3": FP8E4M3, "e5m2": FP8E5M2}.get(args.fp8_format)
-    precision = "bf16" if fp8_dtype is None else fp8_format_name(fp8_dtype)
+    precision = args.weight_quant or ("bf16" if fp8_dtype is None else fp8_format_name(fp8_dtype))
     output_fth = args.output_fth or model_dir / f"qwen3.5-0.8b_decode_{precision}.fth"
     output_fth.parent.mkdir(parents=True, exist_ok=True)
     if args.output_onnx is not None:
@@ -1243,7 +1387,8 @@ def main():
         parser.error("calibration checkpoint hash does not match")
     builder = QwenBuilder(model_dir, args.max_context, fp8_dtype=fp8_dtype,
                           fp8_activation_amax=args.fp8_activation_amax,
-                          fp8_calibration=calibration, fp8_keep_bf16=args.fp8_keep_bf16)
+                          fp8_calibration=calibration, fp8_keep_bf16=args.fp8_keep_bf16,
+                          weight_quant=args.weight_quant)
     with safe_open(shard, framework="pt", device="cpu") as source:
         builder.source = source
         graph = builder.build()

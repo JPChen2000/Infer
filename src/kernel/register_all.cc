@@ -34,6 +34,7 @@
 #include "src/kernel/gemm.h"
 #include "src/kernel/identity.h"
 #include "src/kernel/matmul.h"
+#include "src/kernel/block_quantized_linear.h"
 #include "src/kernel/mul.h"
 #include "src/kernel/pool.h"
 #include "src/kernel/pow.h"
@@ -115,6 +116,7 @@ void RegisterBuiltinKernels() {
     EnsureGemmKernelsRegistered();
     EnsureIdentityKernelsRegistered();
     EnsureMatMulKernelsRegistered();
+    EnsureBlockQuantizedLinearKernelsRegistered();
     EnsureMulKernelsRegistered();
     EnsurePoolKernelsRegistered();
     EnsurePowKernelsRegistered();

@@ -48,7 +48,9 @@ int32_t RuntimeNode::Run() {
     if (kernel == nullptr || !kernel->OwnsParam()) {
         return -1;
     }
+#ifdef FEATHER_DEBUG
     AutoTimer timer(ProfileLabel());
+#endif
     return kernel->compute();
 }
 
@@ -182,6 +184,8 @@ void RuntimeGraph::Clear() {
     value_id_by_name_.clear();
     value_name_by_id_.clear();
     remaining_uses_.clear();
+    initial_uses_.clear();
+    serial_order_.clear();
     output_names_.clear();
     output_tensor_ptrs_.clear();
     thread_pool_.reset();
@@ -268,13 +272,27 @@ int32_t RuntimeGraph::Run() {
     return RunStatus().ok() ? 0 : -1;
 }
 
-Status RuntimeGraph::RunStatus() {
+Status RuntimeGraph::RunStatus() { return RunStatus(std::string{}); }
+
+Status RuntimeGraph::RunStatus(const std::string& unused_terminal_output) {
     if (!finalized_) return Status::Error(StatusCode::kBuildFailed, "runtime graph must be finalized before execution");
     try {
         auto context_scope = backend_->Enter();
         const auto check_status = CheckStatus();
         if (!check_status.ok()) {
             return check_status;
+        }
+        size_t omitted_node = nodes_.size();
+        if (!unused_terminal_output.empty()) {
+            const auto* producer = GetProducerNode(unused_terminal_output);
+            if (!output_names_.count(unused_terminal_output) || !producer ||
+                producer->outputs.size() != 1 || !producer->successors.empty() || !producer->semantics ||
+                !producer->semantics->mutable_inputs.empty() || !producer->semantics->external_inputs.empty() ||
+                !producer->semantics->exclusive_inputs.empty() || producer->semantics->serial_execution) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                    "cannot omit a nonterminal or effectful output: " + unused_terminal_output);
+            }
+            omitted_node = static_cast<size_t>(producer - nodes_.data());
         }
         const auto effects = ValidateOperatorBindings(effect_nodes_, tensors_, &effect_inputs_);
         if (!effects.ok()) return effects.WithContext("execution preflight");
@@ -285,10 +303,10 @@ Status RuntimeGraph::RunStatus() {
                 auto status = node.semantics->validate_runtime(inputs);
                 if (!status.ok()) return status.WithContext("preflight node=" + node.name);
             }
-        ResetPendingDependencies();
+        if (worker_count_ > 1) ResetPendingDependencies();
         ResetRemainingUses();
         execution_status_ = Status::Ok();
-        const auto status = RunSerial();
+        const auto status = RunSerial(omitted_node);
         return status == 0 ? Status::Ok() : (execution_status_.ok()
             ? Status::Error(StatusCode::kExecutionFailed, "runtime graph execution failed") : execution_status_);
     } catch (const std::exception& error) {
@@ -416,6 +434,9 @@ size_t RuntimeGraph::NodeSize() const { return nodes_.size(); }
 size_t RuntimeGraph::WorkerCount() const { return worker_count_; }
 
 int32_t RuntimeGraph::BuildDependencies() {
+    initial_uses_.assign(value_name_by_id_.size(), 0);
+    serial_order_.clear();
+    serial_order_.reserve(nodes_.size());
     std::unordered_set<std::string> names;
     std::unordered_map<ValueId, size_t> producer_by_value;
     for (size_t i = 0; i < nodes_.size(); ++i) {
@@ -429,6 +450,7 @@ int32_t RuntimeGraph::BuildDependencies() {
     for (size_t i = 0; i < nodes_.size(); ++i) {
         for (const auto value_id : nodes_[i].input_ids) {
             if (value_id >= value_name_by_id_.size()) return -1;
+            ++initial_uses_[value_id];
             const auto producer = producer_by_value.find(value_id);
             if (producer == producer_by_value.end()) {
                 if (GetTensor(value_name_by_id_[value_id]) == nullptr) return -1;
@@ -440,17 +462,18 @@ int32_t RuntimeGraph::BuildDependencies() {
         }
     }
     std::vector<size_t> pending(nodes_.size());
-    std::queue<size_t> ready;
+    // Match the memory planner's lowest-ready-index lifetime order.
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
     for (size_t i = 0; i < nodes_.size(); ++i) {
         pending[i] = nodes_[i].pending_dependencies = nodes_[i].predecessors.size();
         if (pending[i] == 0) ready.push(i);
     }
-    size_t visited = 0;
     while (!ready.empty()) {
-        const auto i = ready.front(); ready.pop(); ++visited;
+        const auto i = ready.top(); ready.pop();
+        serial_order_.push_back(i);
         for (const auto user : nodes_[i].successors) if (--pending[user] == 0) ready.push(user);
     }
-    return visited == nodes_.size() ? 0 : -1;
+    return serial_order_.size() == nodes_.size() ? 0 : -1;
 }
 
 void RuntimeGraph::ResetPendingDependencies() {
@@ -460,12 +483,7 @@ void RuntimeGraph::ResetPendingDependencies() {
 }
 
 void RuntimeGraph::ResetRemainingUses() {
-    remaining_uses_.clear();
-    for (const auto& node : nodes_) {
-        for (const auto value_id : node.input_ids) {
-            ++remaining_uses_[value_id];
-        }
-    }
+    remaining_uses_ = initial_uses_;
 }
 
 bool RuntimeGraph::ShouldKeepTensorDevice(const std::string& value_name, const std::shared_ptr<Tensor>& tensor) const {
@@ -497,15 +515,12 @@ void RuntimeGraph::RefreshOutputTensorPointers() {
 void RuntimeGraph::ReleaseUnusedInputs(const RuntimeNode& node) {
     std::lock_guard<std::mutex> lock(uses_mutex_);
     for (const auto value_id : node.input_ids) {
-        auto it = remaining_uses_.find(value_id);
-        if (it == remaining_uses_.end()) {
+        auto& uses = remaining_uses_[value_id];
+        if (uses == 0) {
             continue;
         }
-        if (it->second == 0) {
-            continue;
-        }
-        --it->second;
-        if (it->second != 0) {
+        --uses;
+        if (uses != 0) {
             continue;
         }
         if (value_id >= value_name_by_id_.size()) {
@@ -550,14 +565,19 @@ int32_t RuntimeGraph::FinalizeNodeRun(const RuntimeNode& node, int32_t status) {
     return status;
 }
 
-int32_t RuntimeGraph::RunNode(size_t index) {
+int32_t RuntimeGraph::RunNode(size_t index, size_t omitted_node) {
     try {
         auto context_scope = backend_->Enter();
         if (index >= nodes_.size()) {
             return -1;
         }
         auto& node = nodes_[index];
-        const auto begin = std::chrono::steady_clock::now();
+        if (index == omitted_node) {
+            ReleaseUnusedInputs(node);
+            return 0;
+        }
+        const auto begin = profiling_enabled_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
         auto status = PrepareNodeForRun(node);
         if (status == 0) {
             try {
@@ -586,8 +606,10 @@ int32_t RuntimeGraph::RunNode(size_t index) {
             if (execution_status_.ok()) execution_status_ = Status::Error(StatusCode::kExecutionFailed,
                 "node=" + node.name + " op=" + node.op_type + " device=" + std::to_string(static_cast<int>(node.kernel_device)));
         }
-        const auto end = std::chrono::steady_clock::now();
-        RecordNodeProfile(node.name, node.op_type, std::chrono::duration<double, std::milli>(end - begin).count());
+        if (profiling_enabled_) {
+            const auto end = std::chrono::steady_clock::now();
+            RecordNodeProfile(node.name, node.op_type, std::chrono::duration<double, std::milli>(end - begin).count());
+        }
         return status;
     } catch (const std::exception& error) {
         std::lock_guard<std::mutex> lock(error_mutex_);
@@ -597,39 +619,15 @@ int32_t RuntimeGraph::RunNode(size_t index) {
     }
 }
 
-int32_t RuntimeGraph::RunSerial() {
+int32_t RuntimeGraph::RunSerial(size_t omitted_node) {
     if (nodes_.size() < 2 || worker_count_ == 1 || thread_pool_ == nullptr) {
-        // Memory lifetimes use the lowest ready node index at compile time.
-        // Keep the same order even when independent branches become ready.
-        std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
-        size_t completed = 0;
-        for (size_t i = 0; i < nodes_.size(); ++i) {
-            if (nodes_[i].pending_dependencies == 0) {
-                ready.push(i);
-            }
-        }
-
-        while (!ready.empty()) {
-            const size_t index = ready.top();
-            ready.pop();
-            const auto status = RunNode(index);
+        for (const auto index : serial_order_) {
+            const auto status = RunNode(index, omitted_node);
             if (status != 0) {
                 return status;
             }
-            ++completed;
-            for (const auto succ_index : nodes_[index].successors) {
-                auto& succ = nodes_[succ_index];
-                if (succ.pending_dependencies == 0) {
-                    return -1;
-                }
-                --succ.pending_dependencies;
-                if (succ.pending_dependencies == 0) {
-                    ready.push(succ_index);
-                }
-            }
         }
-
-        return completed == nodes_.size() ? 0 : -1;
+        return 0;
     }
 
     std::mutex mutex;
@@ -650,7 +648,7 @@ int32_t RuntimeGraph::RunSerial() {
     }
 
     auto run_node = [&](int /*tid*/, size_t index) -> int {
-        const auto status = RunNode(index);
+        const auto status = RunNode(index, omitted_node);
         {
             std::lock_guard<std::mutex> lock(mutex);
             --in_flight;

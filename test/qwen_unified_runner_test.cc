@@ -6,6 +6,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -15,7 +16,10 @@
 #endif
 
 #include "demo/qwen_runner.h"
+#include "demo/internal/qwen_execution_plan.h"
 #include "model/model_io.h"
+#include "util/bf16.h"
+#include "util/cpu_features.h"
 
 namespace {
 using namespace feather;
@@ -40,12 +44,13 @@ model::NodeDesc UnifiedNode(const std::string& name, const std::string& op,
 
 class UnifiedFixture {
  public:
-    explicit UnifiedFixture(int64_t context = 32) {
+    explicit UnifiedFixture(int64_t context = 32, bool bf16_head = false, bool state_reader = false) {
         static std::atomic<int> id{0};
         path = std::filesystem::temp_directory_path() /
             ("qwen_unified_runner_fixture_" + std::to_string(id.fetch_add(1)) + ".fth");
         model::ModelDesc m;
         m.name = "unified_runner_fixture"; m.version = 1;
+        if (bf16_head) m.name = "qwen_unified_runner_fixture";
         m.metadata["qwen.execution.version"] = int64_t{2};
         m.metadata["qwen.execution.sequence"] = int64_t{1};
         m.metadata["qwen.cache.layout"] = std::string("position");
@@ -105,6 +110,12 @@ class UnifiedFixture {
         auto logits = UnifiedNode("logits", "Reshape", {"logit_row"}, {"logits"});
         logits.attributes["shape"] = std::vector<int64_t>{1,1,4};
         m.graph.nodes = {ones,shape_ones,gates,values,shape_v,recurrence,state_row,projection,logits};
+        if (state_reader) {
+            m.graph.values.push_back(UnifiedValue("old_state_twice", {1,1,1,2}, DataType::FP32));
+            m.graph.outputs.push_back("old_state_twice");
+            m.graph.nodes.push_back(UnifiedNode("observe_old_state", "Add",
+                {"recurrent_state_0", "recurrent_state_0"}, {"old_state_twice"}));
+        }
         std::unordered_map<std::string, std::shared_ptr<Tensor>> weights;
         const auto weight = [&](const std::string& name, std::vector<float> data, std::vector<int64_t> dims) {
             auto tensor = std::make_shared<Tensor>(); tensor->Assign<float>(data,dims); weights[name] = tensor;
@@ -113,6 +124,32 @@ class UnifiedFixture {
         weight("gate_table", {.5f,.5f,.5f,.5f}, {4,1});
         weight("value_table", {0,0,1,-1,-1,1,0,0}, {4,2});
         weight("logit_weight", {0,1,-1,0,0,-1,1,0}, {2,4});
+        if (bf16_head) {
+            for (auto& value : m.graph.values) {
+                if (value.tensor.name == "logit_weight") {
+                    value.tensor.dims = {4,2};
+                    value.tensor.data_type = DataType::BF16;
+                }
+                if (value.tensor.name == "logits") {
+                    value.tensor.dims = {1,4};
+                    value.tensor.data_type = DataType::BF16;
+                }
+            }
+            m.graph.values.push_back(UnifiedValue("head_input", {1,2}, DataType::BF16));
+            auto cast = UnifiedNode("cast_head", "Cast", {"state_row"}, {"head_input"});
+            cast.attributes["to"] = int64_t{16};
+            auto head = UnifiedNode("projection", "Gemm", {"head_input","logit_weight"}, {"logits"});
+            head.attributes["transB"] = int64_t{1};
+            m.graph.nodes.pop_back();
+            m.graph.nodes.pop_back();
+            m.graph.nodes.push_back(cast);
+            m.graph.nodes.push_back(head);
+            std::vector<BFloat16> data;
+            for (float x : {0,0,1,-1,-1,1,0,0}) data.push_back(BFloat16{FloatToBFloat16(x)});
+            auto tensor = std::make_shared<Tensor>();
+            tensor->Assign<BFloat16>(data, {4,2});
+            weights["logit_weight"] = tensor;
+        }
         // With k=q=1 and beta=decay=.5, each state column follows
         // s[t]=.25*s[t-1]+.5*v[t]. Token 1 leaves a positive sign,
         // token 2 a negative sign, and zero tokens preserve that sign. The
@@ -141,6 +178,354 @@ class QwenUnifiedRunnerTest : public testing::TestWithParam<QwenBackend> {
     }
 };
 
+#ifdef FEATHER_WITH_CUDA
+TEST(QwenUnifiedCudaCaptureTest, RecurrenceWritesStableStateWithoutCommitCopy) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan decode(state), prefill(state);
+    demo::QwenLoadOptions options;
+    QwenRunner reference;
+    auto reference_options = options;
+    reference_options.context_size = 32;
+    reference_options.retain_logits = true;
+    ASSERT_EQ(reference.Load(fixture.path.string(), QwenBackend::kCommon, reference_options), 0);
+    ASSERT_EQ(decode.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0)
+        << decode.last_error_;
+    ASSERT_EQ(prefill.Build(resources, resources->decode, QwenBackend::kCuda, options, 32, 4, &decode), 0)
+        << prefill.last_error_;
+    const auto* recurrence = decode.Runtime().GetProducerNode("next_recurrent_state_0");
+    ASSERT_NE(recurrence, nullptr);
+    ASSERT_EQ(recurrence->op_type, "QwenGatedDeltaSequenceInplace");
+    const auto input = decode.Runtime().GetTensor("recurrent_state_0");
+    const auto original_storage = input->storage();
+    for (int reset = 0; reset < 3; ++reset) {
+        ASSERT_EQ(decode.Reset(), 0);
+        ASSERT_EQ(reference.Reset(), 0);
+        for (const int64_t seed : {1, 2, 0}) {
+            const int64_t chunk[] = {seed, 0, 0, 0};
+            int64_t next = -1;
+            ASSERT_EQ(prefill.RunStep(chunk, 4, &next), 0) << prefill.last_error_;
+            ASSERT_EQ(reference.Consume({seed, 0, 0, 0}), 0);
+            const auto output = prefill.Runtime().GetTensor("next_recurrent_state_0");
+            EXPECT_EQ(prefill.Runtime().Backend().DeviceStorage(*input),
+                      prefill.Runtime().Backend().DeviceStorage(*output));
+            for (int i = 0; i < 4; ++i) {
+                const int64_t zero = 0;
+                ASSERT_EQ(decode.RunStep(&zero, 1, &next), 0) << decode.last_error_;
+                std::vector<float> expected;
+                ASSERT_EQ(reference.EvaluateToken(zero, &expected), 0);
+                EXPECT_EQ(next, std::max_element(expected.begin(), expected.end()) - expected.begin());
+                EXPECT_EQ(input->storage(), original_storage);
+                EXPECT_EQ(decode.Runtime().Backend().DeviceStorage(*input),
+                          decode.Runtime().Backend().DeviceStorage(
+                              *decode.Runtime().GetTensor("next_recurrent_state_0")));
+            }
+        }
+        EXPECT_GT(decode.cuda_graph_launch_count_, 0);
+    }
+}
+
+TEST(QwenUnifiedCudaCaptureTest, KeepsFunctionalRecurrenceWhenOldStateHasAnotherReader) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture(32, false, true);
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan plan(state);
+    demo::QwenLoadOptions options;
+    ASSERT_EQ(plan.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0)
+        << plan.last_error_;
+    ASSERT_EQ(plan.Runtime().GetProducerNode("next_recurrent_state_0")->op_type, "QwenGatedDeltaSequence");
+    int64_t next = -1;
+    int64_t token = 1;
+    ASSERT_EQ(plan.RunStep(&token, 1, &next), 0) << plan.last_error_;
+    const auto old_state = plan.Runtime().GetTensor("old_state_twice");
+    ASSERT_TRUE(plan.Runtime().Backend().ReadHost(*old_state).ok());
+    EXPECT_FLOAT_EQ(old_state->data<float>()[0], 0.0f);
+    EXPECT_FLOAT_EQ(old_state->data<float>()[1], 0.0f);
+    token = 0;
+    ASSERT_EQ(plan.RunStep(&token, 1, &next), 0) << plan.last_error_;
+    ASSERT_TRUE(plan.Runtime().Backend().ReadHost(*old_state).ok());
+    EXPECT_FLOAT_EQ(old_state->data<float>()[0], 1.0f);
+    EXPECT_FLOAT_EQ(old_state->data<float>()[1], -1.0f);
+}
+
+TEST(QwenUnifiedCudaCaptureTest, StateOnlyAndIntermediatePromptChunksSkipUnusedHead) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture(32, true);
+    QwenRunner runner;
+    ASSERT_EQ(runner.Load(fixture.path.string(), QwenBackend::kCuda, 32), 0);
+    ASSERT_EQ(runner.Consume({1}), 0);
+    runner.SetRuntimeProfilingEnabled(true);
+    std::vector<int64_t> generated;
+    ASSERT_EQ(runner.Generate(std::vector<int64_t>(13, 0), 3, {}, &generated), 0) << runner.LastError();
+    EXPECT_EQ(generated, (std::vector<int64_t>{1,1,1}));
+    const auto calls = [&] {
+        int64_t count = 0;
+        for (const auto& record : runner.RuntimeProfileRecords())
+            if (record.timing.op_type == "QwenGemmArgmax") count += record.timing.call_count;
+        return count;
+    };
+    EXPECT_EQ(calls(), 3);
+    ASSERT_EQ(runner.Consume({2,0,0,0}), 0);
+    EXPECT_EQ(calls(), 3);
+    ASSERT_EQ(runner.Generate({0}, 1, {}, &generated), 0);
+    EXPECT_EQ(generated, (std::vector<int64_t>{2}));
+    EXPECT_EQ(calls(), 4);
+}
+
+TEST(QwenUnifiedCudaCaptureTest, ResetReusesCaptureAndClearsDeviceStateBeforeFirstReplay) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan plan(state);
+    demo::QwenLoadOptions options;
+    ASSERT_EQ(plan.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0)
+        << plan.last_error_;
+    int64_t next = -1;
+    for (const int64_t token : {2, 0, 0, 0}) {
+        ASSERT_EQ(plan.RunStep(&token, 1, &next), 0) << plan.last_error_;
+        EXPECT_EQ(next, 2);
+    }
+    ASSERT_GT(plan.cuda_graph_launch_count_, 0);
+    // A stale negative device state would select token 2 after zero input.
+    // The very first post-reset step must both replay and observe zero state.
+    for (const int64_t seed : {0, 1, 2, 0}) {
+        ASSERT_EQ(plan.Reset(), 0) << plan.last_error_;
+        EXPECT_EQ(plan.cuda_graph_launch_count_, 0);
+        ASSERT_EQ(plan.RunStep(&seed, 1, &next), 0) << plan.last_error_;
+        EXPECT_EQ(next, seed);
+        EXPECT_EQ(plan.cuda_graph_launch_count_, 1);
+        const int64_t zero = 0;
+        ASSERT_EQ(plan.RunStep(&zero, 1, &next), 0) << plan.last_error_;
+        EXPECT_EQ(next, seed);
+    }
+    plan.SetRuntimeProfilingEnabled(true);
+    ASSERT_EQ(plan.Reset(), 0);
+    const int64_t zero = 0;
+    ASSERT_EQ(plan.RunStep(&zero, 1, &next), 0);
+    EXPECT_EQ(next, 0);
+    EXPECT_EQ(plan.cuda_graph_launch_count_, 0);
+    EXPECT_FALSE(plan.Runtime().ProfileSummaries().empty());
+}
+
+TEST(QwenUnifiedCudaCaptureTest, PrefillCaptureCommitsSharedStateAndReplaysAfterReset) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan decode(state), prefill(state);
+    demo::QwenLoadOptions options;
+    ASSERT_EQ(decode.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0);
+    ASSERT_EQ(prefill.Build(resources, resources->decode, QwenBackend::kCuda, options, 32, 4, &decode), 0);
+    const int64_t negative[] = {2,0,0,0}, zeros[] = {0,0,0,0}, zero = 0;
+    int64_t next = -1;
+    ASSERT_EQ(prefill.RunStep(negative, 4, &next), 0);
+    EXPECT_EQ(next, 2);
+    ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0);
+    EXPECT_EQ(next, 2);
+    ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0);
+    EXPECT_EQ(next, 2);
+    EXPECT_GT(prefill.cuda_graph_launch_count_, 0);
+    ASSERT_EQ(decode.RunStep(&zero, 1, &next), 0);
+    EXPECT_EQ(next, 2);
+    ASSERT_EQ(prefill.Reset(), 0);
+    ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0) << prefill.last_error_;
+    EXPECT_EQ(next, 0);
+    EXPECT_EQ(prefill.cuda_graph_launch_count_, 1);
+    const int64_t positive[] = {1,0,0,0};
+    ASSERT_EQ(prefill.RunStep(positive, 4, &next), 0);
+    EXPECT_EQ(next, 1);
+    ASSERT_EQ(decode.RunStep(&zero, 1, &next), 0);
+    EXPECT_EQ(next, 1);
+}
+
+TEST(QwenUnifiedCudaCaptureTest, ShortRequestsAccumulateWarmupWithoutCapturingStaleResetState) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan decode(state), plan(state);
+    demo::QwenLoadOptions options;
+    ASSERT_EQ(decode.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0);
+    ASSERT_EQ(plan.Build(resources, resources->decode, QwenBackend::kCuda, options, 32, 4, &decode), 0)
+        << plan.last_error_;
+    int64_t next = -1;
+    for (const int64_t seed : {2,1}) {
+        const int64_t tokens[] = {seed,0,0,0};
+        ASSERT_EQ(plan.RunStep(tokens, 4, &next), 0);
+        EXPECT_EQ(next, seed);
+        ASSERT_EQ(plan.Reset(), 0);
+    }
+    const int64_t zeros[] = {0,0,0,0};
+    ASSERT_EQ(plan.RunStep(zeros, 4, &next), 0);
+    EXPECT_EQ(next, 0);
+    EXPECT_EQ(plan.cuda_graph_launch_count_, 1);
+    const int64_t positive[] = {1,0,0,0};
+    ASSERT_EQ(plan.RunStep(positive, 4, &next), 0);
+    EXPECT_EQ(next, 1);
+    ASSERT_EQ(plan.RunStep(zeros, 4, &next), 0);
+    EXPECT_EQ(next, 1);  // Replaying must not re-upload the captured zero state.
+}
+
+TEST(QwenUnifiedCudaCaptureTest, ReplayRefreshesStateCoherenceAfterSiblingFallbackReset) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    for (int warmups : {2, 3}) {
+        SCOPED_TRACE(warmups);
+        UnifiedFixture fixture;
+        auto resources = std::make_shared<demo::internal::QwenModelResources>();
+        ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+        resources->decode.path = fixture.path.string();
+        demo::internal::QwenDecodeState state;
+        demo::internal::QwenExecutionPlan decode(state), prefill(state);
+        demo::QwenLoadOptions options;
+        ASSERT_EQ(decode.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0);
+        ASSERT_EQ(prefill.Build(resources, resources->decode, QwenBackend::kCuda, options, 32, 4, &decode), 0);
+        // Pin the tiny fixture's intermediates to isolate state coherence from
+        // allocator warmup differences between the two sequence shapes.
+        for (const auto& node : decode.model_.graph.nodes)
+            for (const auto& name : node.outputs)
+                if (auto tensor = decode.Runtime().GetTensor(name))
+                    decode.Runtime().Backend().MarkPersistent(*tensor, true);
+        int64_t next = -1;
+        const int64_t zeros[] = {0,0,0,0};
+        ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0);
+        // Warm decode last so the sibling's temporary allocation shapes do
+        // not force an unrelated capture fallback from a cold memory pool.
+        for (int i = 0; i < warmups; ++i) {
+            const int64_t token = i == 0 ? 2 : 0;
+            ASSERT_EQ(decode.RunStep(&token, 1, &next), 0);
+        }
+        EXPECT_EQ(decode.cuda_graph_launch_count_, warmups == 3 ? 1 : 0);
+        // Model a sibling that kept working eagerly after unsupported capture.
+        prefill.cuda_graph_capture_disabled_ = true;
+        ASSERT_EQ(decode.Reset(), 0);
+        ASSERT_EQ(prefill.Reset(), 0);
+        const int64_t positive = 1;
+        ASSERT_EQ(decode.RunStep(&positive, 1, &next), 0);
+        EXPECT_EQ(next, 1);
+        EXPECT_EQ(decode.cuda_graph_launch_count_, 1);
+        const int64_t zero = 0;
+        ASSERT_EQ(decode.RunStep(&zero, 1, &next), 0);
+        EXPECT_EQ(next, 1);  // A newly captured graph must not include a reset upload.
+        ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0);
+        EXPECT_EQ(next, 1);  // Eager acquisition must preserve replayed GPU state.
+    }
+}
+
+TEST(QwenUnifiedCudaCaptureTest, ResetReplayMarksFreshDeviceStateForHostReaders) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP();
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    demo::internal::QwenDecodeState state;
+    demo::internal::QwenExecutionPlan plan(state);
+    demo::QwenLoadOptions options;
+    ASSERT_EQ(plan.Build(resources, resources->decode, QwenBackend::kCuda, options, 32), 0);
+    int64_t next = -1;
+    for (const int64_t token : {2,0,0}) ASSERT_EQ(plan.RunStep(&token, 1, &next), 0);
+    ASSERT_GT(plan.cuda_graph_launch_count_, 0);
+    ASSERT_EQ(plan.Reset(), 0);
+    const int64_t positive = 1;
+    ASSERT_EQ(plan.RunStep(&positive, 1, &next), 0);
+    auto tensor = plan.Runtime().GetTensor("recurrent_state_0");
+    ASSERT_TRUE(plan.Runtime().Backend().ReadHost(*tensor).ok());
+    EXPECT_FLOAT_EQ(tensor->data<float>()[0], .5f);
+    EXPECT_FLOAT_EQ(tensor->data<float>()[1], -.5f);
+}
+#endif
+
+TEST(QwenUnifiedProfileTest, ComputesHeadOnlyWhenGenerationNeedsNextTokenAndKeepsState) {
+    if (!HostSupportsX86Kernels()) GTEST_SKIP();
+    UnifiedFixture fixture(32, true);
+    QwenRunner runner;
+    ASSERT_EQ(runner.Load(fixture.path.string(), QwenBackend::kX86, 32), 0) << runner.LastError();
+    ASSERT_EQ(runner.Consume({1}), 0);
+    runner.SetRuntimeProfilingEnabled(true);
+    std::vector<int64_t> generated;
+    ASSERT_EQ(runner.Generate(std::vector<int64_t>(13, 0), 3, {}, &generated), 0) << runner.LastError();
+    EXPECT_EQ(generated, (std::vector<int64_t>{1,1,1}));
+    EXPECT_EQ(runner.TokensProcessed(), 17);
+    const auto head_calls = [&] {
+        int64_t calls = 0;
+        for (const auto& record : runner.RuntimeProfileRecords())
+            if (record.timing.op_type == "QwenGemmArgmax") calls += record.timing.call_count;
+        return calls;
+    };
+    EXPECT_EQ(head_calls(), 3);  // Final prompt chunk plus two continuing tokens.
+    ASSERT_EQ(runner.Consume({2,0,0,0}), 0);
+    EXPECT_EQ(head_calls(), 3);  // Consuming tokens only updates state.
+    ASSERT_EQ(runner.Generate({0}, 1, {}, &generated), 0);
+    EXPECT_EQ(generated, (std::vector<int64_t>{2}));
+    EXPECT_EQ(head_calls(), 4);
+    EXPECT_EQ(runner.TokensProcessed(), 23);
+    ASSERT_EQ(runner.Generate({0}, 3, {2}, &generated), 0);
+    EXPECT_EQ(generated, (std::vector<int64_t>{2}));
+    EXPECT_EQ(runner.LastFinishReason(), demo::QwenFinishReason::kEos);
+    EXPECT_EQ(head_calls(), 5);  // EOS is consumed without predicting after it.
+    EXPECT_EQ(runner.TokensProcessed(), 25);
+}
+
+TEST(QwenUnifiedExecutionPlanTest, HostPlansUseHostBackendAndKeepSharedStateAcrossSequencePlans) {
+    UnifiedFixture fixture;
+    auto resources = std::make_shared<demo::internal::QwenModelResources>();
+    ASSERT_TRUE(resources->decode.loader.Load(fixture.path.string()));
+    resources->decode.path = fixture.path.string();
+    for (const auto backend : {QwenBackend::kCommon, QwenBackend::kHost, QwenBackend::kX86}) {
+        if (backend == QwenBackend::kX86 && !HostSupportsX86Kernels()) continue;
+        demo::internal::QwenDecodeState state;
+        demo::internal::QwenExecutionPlan decode(state), prefill(state);
+        demo::QwenLoadOptions options;
+        ASSERT_EQ(decode.Build(resources, resources->decode, backend, options, 32), 0) << decode.last_error_;
+#ifdef FEATHER_WITH_CUDA
+        // Host inputs must not be registered or synchronized through CUDA.
+        EXPECT_FALSE(decode.Runtime().Backend().CudaContext());
+#endif
+        ASSERT_EQ(prefill.Build(resources, resources->decode, backend, options, 32, 4, &decode), 0)
+            << prefill.last_error_;
+#ifdef FEATHER_WITH_CUDA
+        EXPECT_FALSE(prefill.Runtime().Backend().CudaContext());
+#endif
+        const int64_t tokens[] = {2,0,0,0};
+        int64_t next = -1;
+        decode.SetRuntimeProfilingEnabled(true);
+        prefill.SetRuntimeProfilingEnabled(true);
+        ASSERT_EQ(prefill.RunStep(tokens, 4, &next), 0);
+        EXPECT_EQ(next, 2);
+        const int64_t zero = 0;
+        ASSERT_EQ(decode.RunStep(&zero, 1, &next), 0);
+        EXPECT_EQ(next, 2);
+        EXPECT_EQ(state.tokens_processed, 5);
+        EXPECT_FALSE(decode.Runtime().ProfileSummaries().empty());
+        ASSERT_EQ(decode.Reset(), 0);
+        const int64_t zeros[] = {0,0,0,0};
+        ASSERT_EQ(prefill.RunStep(zeros, 4, &next), 0);
+        EXPECT_EQ(next, 0);
+        EXPECT_EQ(state.tokens_processed, 4);
+    }
+}
+
 TEST_P(QwenUnifiedRunnerTest, PromptThirteenMatchesSerialFromNonzeroStateAndReusesFourPlans) {
     UnifiedFixture fixture;
     QwenRunner chunked, serial;
@@ -160,6 +545,40 @@ TEST_P(QwenUnifiedRunnerTest, PromptThirteenMatchesSerialFromNonzeroStateAndReus
     ASSERT_EQ(chunked.Generate(std::vector<int64_t>(13,0), 1, {}, &actual), 0) << chunked.LastError();
     EXPECT_EQ(actual, (std::vector<int64_t>{0})); EXPECT_EQ(chunked.CachedPlanCount(), 4u);
     EXPECT_EQ(chunked.TokensProcessed(), 14);
+}
+
+TEST_P(QwenUnifiedRunnerTest, ProfilingIncludesAllPlansAndSurvivesContextGrowth) {
+    UnifiedFixture fixture(16);
+    QwenRunner runner;
+    ASSERT_EQ(runner.Load(fixture.path.string(), GetParam(), 16), 0);
+    EXPECT_TRUE(runner.RuntimeProfileRecords().empty());
+    runner.SetRuntimeProfilingEnabled(true);
+    ASSERT_EQ(runner.Consume(std::vector<int64_t>(13, 0)), 0) << runner.LastError();
+    const auto before = runner.RuntimeProfileRecords();
+    ASSERT_FALSE(before.empty());
+    std::set<int64_t> sequences;
+    int64_t calls = 0;
+    for (const auto& record : before) {
+        sequences.insert(record.sequence_length);
+        calls += record.timing.call_count;
+    }
+    EXPECT_EQ(sequences, (std::set<int64_t>{1, 4, 8}));
+    EXPECT_NE(runner.ReserveContext(65), 0);
+    EXPECT_EQ(runner.RuntimeProfileRecords().size(), before.size());
+    ASSERT_EQ(runner.ReserveContext(32), 0) << runner.LastError();
+    EXPECT_EQ(runner.RuntimeProfileRecords().size(), before.size());
+    ASSERT_EQ(runner.Consume({0}), 0);
+    int64_t after_calls = 0;
+    for (const auto& record : runner.RuntimeProfileRecords()) after_calls += record.timing.call_count;
+    EXPECT_GT(after_calls, calls);
+    std::unique_ptr<QwenRunner> request;
+    ASSERT_EQ(runner.CreateRequest(&request), 0);
+    EXPECT_TRUE(request->RuntimeProfileRecords().empty());
+    runner.SetRuntimeProfilingEnabled(false);
+    EXPECT_TRUE(runner.RuntimeProfileRecords().empty());
+    runner.SetRuntimeProfilingEnabled(true);
+    ASSERT_EQ(runner.Consume({0}), 0);
+    EXPECT_FALSE(runner.RuntimeProfileRecords().empty());
 }
 
 TEST_P(QwenUnifiedRunnerTest, SplitPromptsPreserveStateWhenSwitchingSequencePlans) {

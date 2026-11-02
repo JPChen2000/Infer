@@ -25,15 +25,21 @@ class QwenExecutionPlan {
     int32_t ValidatePrefillCompanion(const QwenExecutionPlan& companion);
     int32_t PrepareExecutableGraph(const ExecutionSession* weight_source = nullptr);
     int32_t SetRuntimeInputs(const int64_t* token_ids, int64_t count);
-    int32_t CopyState(const StateBinding& binding);
     int32_t UpdateStates();
     int64_t SelectGreedyToken() const;
     bool HasSequenceCapacity() const;
 #ifdef FEATHER_WITH_CUDA
     struct CudaGraphSlot {
+        struct InputBinding {
+            const void* host{nullptr};
+            const void* device{nullptr};
+            size_t bytes{};
+        };
         std::unique_ptr<ExecutionCapture> executable;
         const void* logits_device{nullptr};
         size_t logits_bytes{};
+        std::vector<InputBinding> inputs;
+        bool commits_state{false};
     };
     int32_t CaptureCudaGraph(int slot);
     int32_t LaunchCudaGraph(int slot);
@@ -62,6 +68,7 @@ class QwenExecutionPlan {
     DeviceType backend_device_{DeviceType::COMMON};
     int64_t max_context_{0}, model_context_limit_{0};
     bool optimized_execution_{false};
+    bool terminal_greedy_head_{false};
     int64_t execution_sequence_{1};
     std::string weights_id_;
     int64_t steps_executed_{0}, cuda_graph_launch_count_{0};

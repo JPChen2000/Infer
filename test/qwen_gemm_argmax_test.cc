@@ -302,6 +302,28 @@ TEST(qwen_gemm_argmax_test, X86SingleThreadArgmaxUsesWideTilePath) {
     EXPECT_EQ(token, 65);
 }
 
+TEST(qwen_gemm_argmax_test, Bf16EvenOddColumnsKeepFirstTieAndIgnorePaddedTail) {
+    constexpr int64_t k=2048, n=129;
+    const std::vector<uint16_t> lhs(k,feather::FloatToBFloat16(1.0f));
+    for (const auto pair : {std::pair<int,int>{1,2},{15,16},{63,64},{127,128},{128,128}}) {
+        std::vector<uint16_t> rhs(n*k,feather::FloatToBFloat16(-2.0f));
+        for (int col : {pair.first,pair.second}) {
+            std::fill(rhs.begin()+col*k,rhs.begin()+(col+1)*k,0);
+            rhs[col*k]=feather::FloatToBFloat16(-1.0f);
+        }
+        rhs[3*k]=0x7fc0;  // NaN cannot become the maximum.
+        feather::kernel::x86::PackedBf16TransposedRhs packed;
+        ASSERT_TRUE(packed.Pack(rhs.data(),k,n));
+        int64_t token=-1;
+        ASSERT_EQ(feather::kernel::x86::ComputeLinearRowMajorX86Bf16PackedTransposedRhsArgmax(
+            lhs.data(),rhs.data(),packed,k,n,&token),0);
+        EXPECT_EQ(token,pair.first);
+        ASSERT_EQ(feather::kernel::x86::ComputeLinearRowMajorX86Bf16PackedTransposedRhsArgmaxSingleThread(
+            lhs.data(),rhs.data(),packed,k,n,&token),0);
+        EXPECT_EQ(token,pair.first);
+    }
+}
+
 #ifdef FEATHER_WITH_CUDA
 TEST(qwen_gemm_argmax_test, CudaKernelMatchesCommonForBf16GreedyAndNaNSemantics) {
     if (!HasCudaDevice()) {

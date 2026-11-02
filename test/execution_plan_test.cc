@@ -59,6 +59,79 @@ void Build(StaticGraph& graph) {
     ASSERT_EQ(graph.Build(), 0);
 }
 
+TEST(execution_plan_test, OmittingTerminalOutputPreservesOtherOutputsAndNextFullExecution) {
+    for (auto mode : {RuntimeThreadMode::kSerialGraph, RuntimeThreadMode::kParallelGraph}) {
+        StaticGraph graph;
+        auto model = Chain();
+        model.graph.outputs = {"a3", "out"};
+        graph.SetKernelDevice(DeviceType::COMMON);
+        ASSERT_EQ(graph.SetModel(model), 0);
+        ASSERT_EQ(graph.SetTensor("x", Filled(1)), 0);
+        ASSERT_EQ(graph.SetTensor("b", Filled(2)), 0);
+        ASSERT_EQ(graph.Build(), 0);
+        std::shared_ptr<const CompiledGraph> compiled;
+        ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+        SessionOptions options;
+        options.thread_mode = mode;
+        options.thread_count = 2;
+        options.reuse_memory = mode == RuntimeThreadMode::kSerialGraph;
+        std::unique_ptr<ExecutionSession> session;
+        ASSERT_TRUE(compiled->CreateSession(&session, options).ok());
+        auto& runtime = session->runtime();
+        runtime.SetProfilingEnabled(true);
+        std::fill_n(runtime.GetTensor("out")->mutable_data<float>(), 128, -99.0f);
+        ASSERT_TRUE(runtime.RunStatus("out").ok());
+        EXPECT_FLOAT_EQ(runtime.GetTensor("a3")->data<float>()[0], 5.0f);
+        if (!session->ReusesMemory())
+            EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], -99.0f);
+        ASSERT_EQ(runtime.ProfileSummaries().size(), 4u);
+        ASSERT_TRUE(runtime.RunStatus().ok());
+        EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], 7.0f);
+        ASSERT_EQ(runtime.ProfileSummaries().size(), 5u);
+        EXPECT_EQ(runtime.ProfileSummaries().back().node_name, "n4");
+        EXPECT_EQ(runtime.ProfileSummaries().back().call_count, 1);
+        // A graph output may still feed a consumer. Skipping it would leave
+        // the consumer reading stale values; reject before changing any state.
+        EXPECT_FALSE(runtime.RunStatus("a3").ok());
+        EXPECT_FALSE(runtime.RunStatus("x").ok());
+        EXPECT_FALSE(runtime.RunStatus("missing").ok());
+    }
+}
+
+TEST(execution_plan_test, SharedInputIsReleasedOnlyAfterItsLastUseOnEveryExecution) {
+    struct TrackingBackend final : BackendContext {
+        std::unordered_map<const Tensor*, std::string> names;
+        std::vector<std::string> released;
+        void Release(const Tensor& tensor) override { released.push_back(names.at(&tensor)); }
+    };
+    for (auto mode : {RuntimeThreadMode::kSerialGraph, RuntimeThreadMode::kParallelGraph}) {
+        StaticGraph graph;
+        Build(graph);
+        std::shared_ptr<const CompiledGraph> compiled;
+        ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+        TrackingBackend* tracking = nullptr;
+        SessionOptions options;
+        options.reuse_memory = false;
+        options.thread_mode = mode;
+        options.thread_count = 2;
+        options.backend_factory = [&] {
+            auto backend = std::make_unique<TrackingBackend>();
+            tracking = backend.get();
+            return backend;
+        };
+        std::unique_ptr<ExecutionSession> session;
+        ASSERT_TRUE(compiled->CreateSession(&session, options).ok());
+        for (const auto* name : {"x", "b", "a0", "a1", "a2", "a3", "out"})
+            tracking->names[session->runtime().GetTensor(name).get()] = name;
+        for (int run = 0; run < 2; ++run) {
+            tracking->released.clear();
+            ASSERT_TRUE(session->Run().ok());
+            EXPECT_EQ(tracking->released, (std::vector<std::string>{"x", "a0", "a1", "a2", "a3", "b"}));
+            EXPECT_FLOAT_EQ(session->runtime().GetTensor("out")->data<float>()[0], 7.0f);
+        }
+    }
+}
+
 std::shared_ptr<Tensor> Integers(const std::vector<int64_t>& values) {
     auto tensor = std::make_shared<Tensor>();
     tensor->Assign<int64_t>(values, {static_cast<int64_t>(values.size())});
@@ -724,7 +797,7 @@ TEST(execution_plan_test, PassPipelineChecksPrerequisitesAndValidatesResultingDa
 
 TEST(execution_plan_test, GeneralAndModelSpecificPassPipelinesAreSeparate) {
     EXPECT_EQ(CreateDefaultPassManager()->PassCount(), 6);
-    EXPECT_EQ(CreateQwenPassManager()->PassCount(), 12);
+    EXPECT_EQ(CreateQwenPassManager()->PassCount(), 13);
     EXPECT_EQ(CreateYoloPassManager()->PassCount(), 9);
 }
 #ifdef FEATHER_WITH_CUDA

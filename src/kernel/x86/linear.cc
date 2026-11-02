@@ -165,6 +165,16 @@ inline void FmaBf16x16(__m256 lhs, const uint16_t* rhs, __m256* acc_lo, __m256* 
     *acc_hi = _mm256_fmadd_ps(lhs, values.hi, *acc_hi);
 }
 
+// A 32-bit word contains two BF16 values. Splitting its low/high halves
+// directly yields even/odd columns, avoiding widening and lane extraction.
+inline void FmaBf16x16EvenOdd(__m256 lhs, const uint16_t* rhs, __m256* even, __m256* odd) {
+    const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rhs));
+    const __m256 ev = _mm256_castsi256_ps(_mm256_slli_epi32(bits,16));
+    const __m256 od = _mm256_castsi256_ps(_mm256_and_si256(bits,_mm256_set1_epi32(0xffff0000u)));
+    *even = _mm256_fmadd_ps(lhs,ev,*even);
+    *odd = _mm256_fmadd_ps(lhs,od,*odd);
+}
+
 inline __m256i RoundBf16Bits(__m256 value) {
     const __m256i bits = _mm256_castps_si256(value);
     const __m256i exponent = _mm256_and_si256(bits, _mm256_set1_epi32(0x7f800000));
@@ -622,7 +632,7 @@ inline __m256i Bf16SortableKeys(__m256i rounded_bits) {
 }
 
 inline void ConsiderRoundedBf16Vector(__m256 value, int64_t base_index, int64_t lane_limit,
-                                      Bf16ArgmaxResult* result) {
+                                      Bf16ArgmaxResult* result, int64_t index_stride = 1) {
     if (result == nullptr || lane_limit <= 0) {
         return;
     }
@@ -632,15 +642,16 @@ inline void ConsiderRoundedBf16Vector(__m256 value, int64_t base_index, int64_t 
     alignas(32) uint32_t sortable_keys[8];
     _mm256_store_si256(reinterpret_cast<__m256i*>(bits), rounded_bits);
     _mm256_store_si256(reinterpret_cast<__m256i*>(sortable_keys), keys);
-    const int valid_lane_count = std::min<int64_t>(lane_limit, 8);
+    const int valid_lane_count = std::min<int64_t>((lane_limit+index_stride-1)/index_stride, 8);
     for (int lane = 0; lane < valid_lane_count; ++lane) {
         const uint16_t selected_bits = static_cast<uint16_t>(bits[lane]);
         if ((selected_bits & 0x7f80u) == 0x7f80u && (selected_bits & 0x007fu) != 0) {
             continue;
         }
         const uint32_t key = sortable_keys[lane];
-        if (result->index < 0 || key > result->key) {
-            result->index = base_index + lane;
+        const int64_t index = base_index + lane*index_stride;
+        if (result->index < 0 || key > result->key || (key == result->key && index < result->index)) {
+            result->index = index;
             result->value = BFloat16ToFloat(selected_bits);
             result->key = key;
         }
@@ -678,40 +689,40 @@ inline Bf16ArgmaxResult ComputeSingleRowWideBf16PackedTransposedArgmaxColumns(co
             const __m256 lhs1 = _mm256_set1_ps(lhs[row + 1]);
             const __m256 lhs2 = _mm256_set1_ps(lhs[row + 2]);
             const __m256 lhs3 = _mm256_set1_ps(lhs[row + 3]);
-            FmaBf16x16(lhs0, rhs_row0 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs0, rhs_row0 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs0, rhs_row0 + 32, &acc4, &acc5);
-            FmaBf16x16(lhs0, rhs_row0 + 48, &acc6, &acc7);
-            FmaBf16x16(lhs1, rhs_row1 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs1, rhs_row1 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs1, rhs_row1 + 32, &acc4, &acc5);
-            FmaBf16x16(lhs1, rhs_row1 + 48, &acc6, &acc7);
-            FmaBf16x16(lhs2, rhs_row2 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs2, rhs_row2 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs2, rhs_row2 + 32, &acc4, &acc5);
-            FmaBf16x16(lhs2, rhs_row2 + 48, &acc6, &acc7);
-            FmaBf16x16(lhs3, rhs_row3 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs3, rhs_row3 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs3, rhs_row3 + 32, &acc4, &acc5);
-            FmaBf16x16(lhs3, rhs_row3 + 48, &acc6, &acc7);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 32, &acc4, &acc5);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 48, &acc6, &acc7);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 32, &acc4, &acc5);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 48, &acc6, &acc7);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 32, &acc4, &acc5);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 48, &acc6, &acc7);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 32, &acc4, &acc5);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 48, &acc6, &acc7);
         }
         for (; row < k; ++row) {
             const __m256 lhs_value = _mm256_set1_ps(lhs[row]);
             const uint16_t* rhs_row = rhs_block + row * kBf16PackedOutputBlock;
-            FmaBf16x16(lhs_value, rhs_row + 0, &acc0, &acc1);
-            FmaBf16x16(lhs_value, rhs_row + 16, &acc2, &acc3);
-            FmaBf16x16(lhs_value, rhs_row + 32, &acc4, &acc5);
-            FmaBf16x16(lhs_value, rhs_row + 48, &acc6, &acc7);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 32, &acc4, &acc5);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 48, &acc6, &acc7);
         }
         const int64_t lane_limit = block_end - block_begin;
-        ConsiderRoundedBf16Vector(acc0, block_begin + 0, lane_limit, &result);
-        ConsiderRoundedBf16Vector(acc1, block_begin + 8, lane_limit - 8, &result);
-        ConsiderRoundedBf16Vector(acc2, block_begin + 16, lane_limit - 16, &result);
-        ConsiderRoundedBf16Vector(acc3, block_begin + 24, lane_limit - 24, &result);
-        ConsiderRoundedBf16Vector(acc4, block_begin + 32, lane_limit - 32, &result);
-        ConsiderRoundedBf16Vector(acc5, block_begin + 40, lane_limit - 40, &result);
-        ConsiderRoundedBf16Vector(acc6, block_begin + 48, lane_limit - 48, &result);
-        ConsiderRoundedBf16Vector(acc7, block_begin + 56, lane_limit - 56, &result);
+        ConsiderRoundedBf16Vector(acc0, block_begin + 0, lane_limit, &result, 2);
+        ConsiderRoundedBf16Vector(acc1, block_begin + 1, lane_limit - 1, &result, 2);
+        ConsiderRoundedBf16Vector(acc2, block_begin + 16, lane_limit - 16, &result, 2);
+        ConsiderRoundedBf16Vector(acc3, block_begin + 17, lane_limit - 17, &result, 2);
+        ConsiderRoundedBf16Vector(acc4, block_begin + 32, lane_limit - 32, &result, 2);
+        ConsiderRoundedBf16Vector(acc5, block_begin + 33, lane_limit - 33, &result, 2);
+        ConsiderRoundedBf16Vector(acc6, block_begin + 48, lane_limit - 48, &result, 2);
+        ConsiderRoundedBf16Vector(acc7, block_begin + 49, lane_limit - 49, &result, 2);
         col = block_end;
     }
     return result;
@@ -748,26 +759,26 @@ inline Bf16ArgmaxResult ComputeSingleRowWideBf16PackedTransposedArgmaxColumns32(
             const __m256 lhs1 = _mm256_set1_ps(lhs[row + 1]);
             const __m256 lhs2 = _mm256_set1_ps(lhs[row + 2]);
             const __m256 lhs3 = _mm256_set1_ps(lhs[row + 3]);
-            FmaBf16x16(lhs0, rhs_row0 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs0, rhs_row0 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs1, rhs_row1 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs1, rhs_row1 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs2, rhs_row2 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs2, rhs_row2 + 16, &acc2, &acc3);
-            FmaBf16x16(lhs3, rhs_row3 + 0, &acc0, &acc1);
-            FmaBf16x16(lhs3, rhs_row3 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs0, rhs_row0 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs1, rhs_row1 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs2, rhs_row2 + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs3, rhs_row3 + 16, &acc2, &acc3);
         }
         for (; row < k; ++row) {
             const __m256 lhs_value = _mm256_set1_ps(lhs[row]);
             const uint16_t* rhs_row = rhs_block + row * kBf16PackedOutputBlock;
-            FmaBf16x16(lhs_value, rhs_row + 0, &acc0, &acc1);
-            FmaBf16x16(lhs_value, rhs_row + 16, &acc2, &acc3);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 0, &acc0, &acc1);
+            FmaBf16x16EvenOdd(lhs_value, rhs_row + 16, &acc2, &acc3);
         }
         const int64_t lane_limit = block_end - block_begin;
-        ConsiderRoundedBf16Vector(acc0, block_begin + 0, lane_limit, &result);
-        ConsiderRoundedBf16Vector(acc1, block_begin + 8, lane_limit - 8, &result);
-        ConsiderRoundedBf16Vector(acc2, block_begin + 16, lane_limit - 16, &result);
-        ConsiderRoundedBf16Vector(acc3, block_begin + 24, lane_limit - 24, &result);
+        ConsiderRoundedBf16Vector(acc0, block_begin + 0, lane_limit, &result, 2);
+        ConsiderRoundedBf16Vector(acc1, block_begin + 1, lane_limit - 1, &result, 2);
+        ConsiderRoundedBf16Vector(acc2, block_begin + 16, lane_limit - 16, &result, 2);
+        ConsiderRoundedBf16Vector(acc3, block_begin + 17, lane_limit - 17, &result, 2);
         col = block_end;
     }
     return result;

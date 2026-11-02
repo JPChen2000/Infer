@@ -20,6 +20,13 @@ class QwenGatedDeltaSequenceKernel : public KernelBase {
  public:
     int32_t compute() override;
 };
+
+template <>
+class QwenGatedDeltaSequenceKernel<DeviceType::X86, DataType::FP32> : public KernelBase {
+ public:
+    Status Supports() const override;
+    int32_t compute() override;
+};
 } // namespace kernel
 } // namespace feather
 #endif

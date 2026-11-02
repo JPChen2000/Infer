@@ -74,6 +74,28 @@ TEST(shared_state_session_test, ShapePlansKeepExactStateObjectAndStorageAfterSou
     EXPECT_EQ(state->storage(), storage); EXPECT_EQ(state->raw_data(), address);
 }
 
+TEST(shared_state_session_test, BatchStateUpdateValidatesAllBindingsBeforeCommitting) {
+    StaticGraph graph; BuildStateGraph(graph);
+    std::shared_ptr<const CompiledGraph> compiled;
+    ASSERT_TRUE(CompiledGraph::Compile(graph,&compiled).ok());
+    std::unique_ptr<ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    ASSERT_TRUE(session->Run().ok());
+    auto state=session->runtime().GetTensor("state");
+    const auto storage=state->storage();
+    // The first binding is valid, but the second has incompatible dimensions.
+    // A loop over individual commits would already have changed state to 2.
+    EXPECT_FALSE(ApplyStateBindings(session->runtime(),
+        {{"state","next",-1,true},{"tokens","next",-1,true}},DeviceType::COMMON).ok());
+    EXPECT_FLOAT_EQ(state->data<float>()[0],0.0f);
+    ASSERT_TRUE(ApplyStateBindings(session->runtime(),{{"state","next",-1,true}},DeviceType::COMMON).ok());
+    EXPECT_FLOAT_EQ(state->data<float>()[0],2.0f);
+    EXPECT_EQ(state->storage(),storage);
+    ASSERT_TRUE(session->Run().ok());
+    ASSERT_TRUE(ApplyStateBindings(session->runtime(),{{"state","next",-1,true}},DeviceType::COMMON).ok());
+    EXPECT_FLOAT_EQ(state->data<float>()[0],4.0f);
+}
+
 TEST(shared_state_session_test, DescriptorOnlyPlansRequireExternalStateAndValidateBinding) {
     StaticGraph graph; BuildStateGraph(graph);
     std::shared_ptr<const CompiledGraph> compiled;

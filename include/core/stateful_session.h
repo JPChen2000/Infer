@@ -27,6 +27,9 @@ struct StateBinding {
 };
 
 Status ApplyStateBinding(RuntimeGraph& graph, const StateBinding& binding, DeviceType device);
+// Check graph bindings once and validate/snapshot the entire state batch
+// before committing any update. Useful for decoders with many recurrent states.
+Status ApplyStateBindings(RuntimeGraph& graph, const std::vector<StateBinding>& bindings, DeviceType device);
 
 // Owns state bindings, while storage and backend resources belong to the graph.
 class StatefulSession {

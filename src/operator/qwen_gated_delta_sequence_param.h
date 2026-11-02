@@ -13,6 +13,9 @@ namespace operators {
 // Each token updates the FP32 state before reading it with that token's q.
 struct QwenGatedDeltaSequenceParam : ParamBase {
     std::shared_ptr<Tensor> state, k, v, beta, decay, q, next_state, out;
+    // CUDA session-only variant: the next-state device view shares the stable
+    // external state allocation. Host Tensor storage stays independent.
+    bool inplace_state{false};
     template <typename Visitor> void VisitTensors(Visitor&& visit) {
         visit(state); visit(k); visit(v); visit(beta); visit(decay); visit(q);
         visit(next_state); visit(out);
@@ -43,6 +46,10 @@ inline bool Overlaps(const Tensor& a, const Tensor& b) {
 inline bool Validate(const QwenGatedDeltaSequenceParam* p, bool require_buffers) {
     if (!p || !p->state || !p->k || !p->v || !p->beta || !p->decay || !p->q ||
         !p->next_state || !p->out) return false;
+    if (p->inplace_state && (p->state->is_immutable() || p->next_state->is_immutable())) return false;
+    if (p->inplace_state)
+        for (const auto& input : {p->k, p->v, p->beta, p->decay, p->q})
+            if (Overlaps(*p->state, *input)) return false;
     const auto& s = p->state->dims();
     const auto& k = p->k->dims();
     if (s.size() != 4 || s[0] != 1 || s[1] <= 0 || s[2] <= 0 || s[3] <= 0 ||

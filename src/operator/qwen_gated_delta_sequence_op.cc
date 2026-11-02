@@ -4,6 +4,7 @@
 #include "src/operator/qwen_gated_delta_sequence_op.h"
 
 #include "core/operator_registry.h"
+#include "core/operator_semantics.h"
 
 namespace feather {
 namespace operators {
@@ -16,6 +17,8 @@ std::shared_ptr<OpBase> BuildSequence(const model::NodeDesc& node, OperatorRegis
         return entry == tensors.end() ? nullptr : entry->second;
     };
     QwenGatedDeltaSequenceParam p{};
+    p.inplace_state = node.op_type == "QwenGatedDeltaSequenceInplace";
+    if (p.inplace_state && context.device != DeviceType::CUDA) return nullptr;
     p.state = find(node.inputs[0]); p.k = find(node.inputs[1]); p.v = find(node.inputs[2]);
     p.beta = find(node.inputs[3]); p.decay = find(node.inputs[4]); p.q = find(node.inputs[5]);
     p.next_state = find(node.outputs[0]); p.out = find(node.outputs[1]);
@@ -44,13 +47,22 @@ void ResizeOutput(const std::shared_ptr<Tensor>& output, const std::vector<int64
 void EnsureQwenGatedDeltaSequenceOperatorsRegistered() {
     static const bool registered = [] {
         OperatorRegistry::instance().Register("QwenGatedDeltaSequence", BuildSequence);
+        OperatorSemantics inplace;
+        inplace.input_count = 6;
+        inplace.mutable_inputs = {0};
+        inplace.external_inputs = {0};
+        inplace.exclusive_inputs = {0};
+        inplace.serial_execution = true;
+        inplace.aliases = {{0, 0, true}};
+        RegisterOperatorSemantics("QwenGatedDeltaSequenceInplace", std::move(inplace));
+        OperatorRegistry::instance().Register("QwenGatedDeltaSequenceInplace", BuildSequence);
         return true;
     }();
     (void)registered;
 }
 
 QwenGatedDeltaSequenceOp::QwenGatedDeltaSequenceOp(std::string name, const QwenGatedDeltaSequenceParam& p)
-    : OpBase(std::move(name), "QwenGatedDeltaSequence"), param_(p) {
+    : OpBase(std::move(name), p.inplace_state ? "QwenGatedDeltaSequenceInplace" : "QwenGatedDeltaSequence"), param_(p) {
     SetInputs({p.state, p.k, p.v, p.beta, p.decay, p.q});
     SetOutputs({p.next_state, p.out});
 }
