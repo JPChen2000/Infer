@@ -20,115 +20,81 @@
 #include <vector>
 
 #include "core/static_graph.h"
-#include "core/tensor.h"
 
 namespace feather {
 
 namespace {
 
-const std::string kMatMulAddFusionPassName = "MatMulAddFusionPass";
-
-bool IsGraphOutput(const StaticGraph& graph, const std::string& value_name) {
-    return graph.IsGraphOutputValue(value_name);
-}
-
-bool IsValidGemmBias(const Tensor* bias, int64_t m, int64_t n) {
-    if (bias == nullptr || !bias->IsInitialized()) {
+bool IsValidGemmBias(const Tensor& bias, const DDim& projection) {
+    const auto& dims = bias.dims().data();
+    if (!bias.IsInitialized() || dims.empty() || dims.back() != projection[projection.size() - 1]) {
         return false;
     }
-    if (bias->dims().size() == 1) {
-        return bias->dims()[0] == n;
-    }
-    if (bias->dims().size() == 2) {
-        return bias->dims()[0] == m && bias->dims()[1] == n;
-    }
-    return false;
+    return (projection.size() == 2 && bias.dims() == projection) ||
+           std::all_of(dims.begin(), dims.end() - 1, [](int64_t dim) { return dim == 1; });
 }
 
-bool MatchMatMulAddPattern(const StaticGraph& graph, const StaticNode& add_node, std::string* matmul_node_name,
-                           std::string* a_name, std::string* b_name, std::string* bias_name) {
-    if (matmul_node_name == nullptr || a_name == nullptr || b_name == nullptr || bias_name == nullptr ||
-        add_node.removed || add_node.op_type != "Add" || add_node.inputs.size() != 2 || add_node.outputs.size() != 1) {
-        return false;
+const StaticNode* MatchProjection(const StaticGraph& graph, const StaticNode& add, size_t input_index) {
+    const auto& projection_name = add.inputs[input_index];
+    const auto* matmul = graph.GetNode(graph.GetProducer(projection_name));
+    if (!matmul || matmul->op_type != "MatMul" || matmul->inputs.size() != 2 || matmul->outputs.size() != 1 ||
+        graph.IsGraphOutputValue(projection_name)) {
+        return nullptr;
     }
+    const auto users = graph.GetUsers(projection_name);
+    if (users.size() != 1 || users.front() != add.name) return nullptr;
 
-    for (size_t matmul_input_index = 0; matmul_input_index < 2; ++matmul_input_index) {
-        const auto& matmul_output = add_node.inputs[matmul_input_index];
-        const auto& candidate_bias = add_node.inputs[1 - matmul_input_index];
-        const auto producer_name = graph.GetProducer(matmul_output);
-        if (producer_name.empty()) {
-            continue;
-        }
-        const auto* matmul_node = graph.GetNode(producer_name);
-        if (matmul_node == nullptr || matmul_node->op_type != "MatMul" || matmul_node->inputs.size() != 2 ||
-            matmul_node->outputs.size() != 1) {
-            continue;
-        }
-        if (IsGraphOutput(graph, matmul_output)) {
-            continue;
-        }
-        const auto users = graph.GetUsers(matmul_output);
-        if (users.size() != 1 || users[0] != add_node.name) {
-            continue;
-        }
-        const auto a = graph.GetTensor(matmul_node->inputs[0]);
-        const auto b = graph.GetTensor(matmul_node->inputs[1]);
-        const auto bias = graph.GetTensor(candidate_bias);
-        if (a == nullptr || b == nullptr || bias == nullptr || a->dims().size() != 2 || b->dims().size() != 2) {
-            continue;
-        }
-        if (a->dims()[1] != b->dims()[0]) {
-            continue;
-        }
-        if (!IsValidGemmBias(bias.get(), a->dims()[0], b->dims()[1])) {
-            continue;
-        }
-        *matmul_node_name = matmul_node->name;
-        *a_name = matmul_node->inputs[0];
-        *b_name = matmul_node->inputs[1];
-        *bias_name = candidate_bias;
-        return true;
+    const auto a = graph.GetTensor(matmul->inputs[0]);
+    const auto b = graph.GetTensor(matmul->inputs[1]);
+    const auto bias = graph.GetTensor(add.inputs[1 - input_index]);
+    const auto projection = graph.GetTensor(projection_name);
+    const auto output = graph.GetTensor(add.outputs.front());
+    if (!a || !b || !bias || !projection || !output || a->dims().size() < 2 || b->dims().size() != 2) {
+        return nullptr;
     }
-    return false;
+    // INT8 Add consumes an activation. INT8 Gemm expects accumulator-domain bias.
+    const auto dtype = a->data_type();
+    if (dtype == DataType::INT8 || b->data_type() != dtype || bias->data_type() != dtype ||
+        projection->data_type() != dtype || output->data_type() != dtype) {
+        return nullptr;
+    }
+    // Add can increase the projection rank through broadcasting.
+    const auto k = a->dims()[a->dims().size() - 1];
+    if (k <= 0 || k != b->dims()[0] || projection->dims() != output->dims() ||
+        !IsValidGemmBias(*bias, projection->dims())) {
+        return nullptr;
+    }
+    return matmul;
 }
 
 }  // namespace
 
-const std::string& MatMulAddFusionPass::name() const { return kMatMulAddFusionPassName; }
+const std::string& MatMulAddFusionPass::name() const {
+    static const std::string name = "MatMulAddFusionPass";
+    return name;
+}
 
 int32_t MatMulAddFusionPass::Run(StaticGraph* graph) {
-    if (graph == nullptr) {
-        return -1;
-    }
+    if (!graph) return -1;
 
-    std::vector<std::string> add_node_names;
+    std::vector<std::string> add_names;
     for (const auto& node : graph->nodes()) {
-        if (!node.removed && node.op_type == "Add") {
-            add_node_names.push_back(node.name);
-        }
+        if (!node.removed && node.op_type == "Add") add_names.push_back(node.name);
     }
-
-    for (const auto& add_node_name : add_node_names) {
-        const auto* add_node = graph->GetNode(add_node_name);
-        if (add_node == nullptr) {
+    for (const auto& name : add_names) {
+        const auto* add = graph->GetNode(name);
+        if (!add || add->inputs.size() != 2 || add->outputs.size() != 1 || add->inputs[0] == add->inputs[1]) {
             continue;
         }
-
-        std::string matmul_node_name;
-        std::string a_name;
-        std::string b_name;
-        std::string bias_name;
-        if (!MatchMatMulAddPattern(*graph, *add_node, &matmul_node_name, &a_name, &b_name, &bias_name)) {
-            continue;
-        }
-        if (!graph->ReplaceNodeOp(add_node_name, "Gemm", {a_name, b_name, bias_name})) {
-            return -1;
-        }
-        if (!graph->RemoveNode(matmul_node_name)) {
-            return -1;
+        for (size_t index = 0; index < 2; ++index) {
+            const auto* matmul = MatchProjection(*graph, *add, index);
+            if (!matmul) continue;
+            const std::string projection = matmul->name;
+            const std::vector<std::string> inputs = {matmul->inputs[0], matmul->inputs[1], add->inputs[1 - index]};
+            if (!graph->ReplaceNodeOp(name, "Gemm", inputs) || !graph->RemoveNode(projection)) return -1;
+            break;
         }
     }
-
     return 0;
 }
 

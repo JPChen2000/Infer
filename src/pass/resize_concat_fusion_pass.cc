@@ -20,7 +20,6 @@
 #include <string>
 #include <vector>
 
-#include "core/operator_registry.h"
 #include "core/static_graph.h"
 
 namespace feather {
@@ -110,19 +109,27 @@ bool MatchResizeConcatPattern(const StaticGraph& graph, const StaticNode& concat
             })) continue;
 
         const auto resize_input = graph.GetTensor(resize_node->inputs[0]);
+        const auto resized = graph.GetTensor(resize_output_name);
         const auto passthrough_input = graph.GetTensor(passthrough_input_name);
         const auto concat_output = graph.GetTensor(concat_node.outputs[0]);
-        if (resize_input == nullptr || passthrough_input == nullptr || concat_output == nullptr) {
+        if (resize_input == nullptr || resized == nullptr || passthrough_input == nullptr || concat_output == nullptr) {
+            continue;
+        }
+        const auto dtype = resize_input->data_type();
+        if ((dtype != DataType::FP32 && dtype != DataType::FP16) ||
+            resized->data_type() != dtype || passthrough_input->data_type() != dtype ||
+            concat_output->data_type() != dtype) {
             continue;
         }
         if (resize_input->dims().size() != 4 || passthrough_input->dims().size() != 4 || concat_output->dims().size() != 4) {
             continue;
         }
-        const auto layout = NormalizeDataLayout(concat_output->layout());
+        const auto layout = concat_output->layout();
         const int64_t normalized_axis =
             *axis_value < 0 ? *axis_value + static_cast<int64_t>(concat_output->dims().size()) : *axis_value;
-        const int64_t channel_axis = layout == DataLayout::NHWC ? 3 : 1;
-        if (normalized_axis != channel_axis) {
+        const auto channel_axis = ChannelAxisForLayout(layout);
+        if (normalized_axis != channel_axis || (*scales)[0] != 1.0f || (*scales)[channel_axis] != 1.0f ||
+            resize_input->layout() != layout || resized->layout() != layout || passthrough_input->layout() != layout) {
             continue;
         }
 
@@ -144,11 +151,19 @@ bool MatchResizeConcatPattern(const StaticGraph& graph, const StaticNode& concat
 
 const std::string& ResizeConcatFusionPass::name() const { return kResizeConcatFusionPassName; }
 
+bool ResizeConcatFusionPass::SupportsDevice([[maybe_unused]] DeviceType device) const {
+#ifdef FEATHER_WITH_CUDA
+    return device == DeviceType::CUDA;
+#else
+    return false;
+#endif
+}
+
 int32_t ResizeConcatFusionPass::Run(StaticGraph* graph) {
     if (graph == nullptr) {
         return -1;
     }
-    if (graph->KernelDevice() != DeviceType::CUDA) {
+    if (!SupportsDevice(graph->KernelDevice())) {
         return 0;
     }
 

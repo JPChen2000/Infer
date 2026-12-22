@@ -23,6 +23,7 @@ namespace feather {
 class ResizeConcatFusionPass : public GraphPass {
    public:
     const std::string& name() const override;
+    bool SupportsDevice(DeviceType device) const override;
     int32_t Run(StaticGraph* graph) override;
 };
 

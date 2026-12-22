@@ -197,10 +197,12 @@ FusionFixture GatedNorm(int64_t tokens, int64_t hidden, bool core_cast = true, b
 void Build(FusionFixture& f, StaticGraph& graph, bool fused) {
     graph.SetKernelDevice(DeviceType::CUDA);
     graph.SetFallbackPolicy(KernelFallbackPolicy::kRequireRequested);
+    f.model.name = "generic_transformer_fixture";
+    f.model.graph.name = "main";
     ASSERT_EQ(graph.SetModel(f.model), 0);
     for (const auto& item : f.inputs) ASSERT_EQ(graph.SetTensor(item.first, item.second), 0);
     ASSERT_EQ(graph.Build(), 0);
-    graph.SetPassManager(fused ? CreateQwenPassManager(false) : std::make_shared<PassManager>());
+    graph.SetPassManager(fused ? CreateDefaultPassManager() : std::make_shared<PassManager>());
     ASSERT_EQ(graph.ApplyPasses(), 0);
 }
 

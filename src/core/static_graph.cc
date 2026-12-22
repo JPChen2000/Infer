@@ -530,7 +530,8 @@ bool StaticGraph::RemoveNodeWithOutputAlias(const std::string& node_name) {
     const auto input = GetTensor(input_name);
     const auto output = GetTensor(output_name);
     if (input == nullptr || output == nullptr || input->dims() != output->dims() ||
-        input->data_type() != output->data_type() || input->layout() != output->layout()) {
+        input->data_type() != output->data_type() || input->layout() != output->layout() ||
+        !HasSameQuantization(input->quantization(), output->quantization())) {
         return false;
     }
 

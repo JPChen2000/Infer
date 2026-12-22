@@ -795,11 +795,6 @@ TEST(execution_plan_test, PassPipelineChecksPrerequisitesAndValidatesResultingDa
     std::shared_ptr<const CompiledGraph> compiled; EXPECT_FALSE(CompiledGraph::Compile(graph, &compiled).ok());
 }
 
-TEST(execution_plan_test, GeneralAndModelSpecificPassPipelinesAreSeparate) {
-    EXPECT_EQ(CreateDefaultPassManager()->PassCount(), 6);
-    EXPECT_EQ(CreateQwenPassManager()->PassCount(), 13);
-    EXPECT_EQ(CreateYoloPassManager()->PassCount(), 9);
-}
 #ifdef FEATHER_WITH_CUDA
 TEST(execution_plan_test, CudaSessionDownloadsOnlyExplicitHostReads) {
     int count = 0;

@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include "core/status.h"
 #include "util/types.h"
@@ -40,15 +41,18 @@ class PassManager {
     void AddPass(std::unique_ptr<GraphPass> pass);
     int32_t Run(StaticGraph* graph) const;
     Status RunStatus(StaticGraph* graph) const;
-    size_t PassCount() const { return passes_.size(); }
 
    private:
     std::vector<std::unique_ptr<GraphPass>> passes_;
 };
 
-std::shared_ptr<PassManager> CreateDefaultPassManager();
-std::shared_ptr<PassManager> CreateYoloPassManager();
-std::shared_ptr<PassManager> CreateQwenPassManager(bool fuse_logits_argmax = true);
+struct PassManagerOptions {
+    std::unordered_set<std::string> terminal_argmax_outputs;
+    // The caller permits these state outputs to share their Identity input.
+    std::unordered_set<std::string> state_outputs_allowing_alias;
+};
+
+std::shared_ptr<PassManager> CreateDefaultPassManager(PassManagerOptions options = {});
 
 }  // namespace feather
 

@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -26,11 +25,11 @@
 #include <utility>
 #include <vector>
 
-#include "core/graph_lowering.h"
-#include "core/static_graph.h"
 #include "demo/image_io.h"
 #include "model/model_io.h"
+#include "tools/int8_model_session.h"
 #include "util/bf16.h"
+#include "util/fp16.h"
 
 namespace {
 
@@ -80,33 +79,6 @@ bool ValueAfter(int argc, char** argv, int* index, std::string* value) {
     return true;
 }
 
-const feather::model::ValueDesc* FindValue(const feather::model::ModelDesc& model, const std::string& name) {
-    for (const auto& value : model.graph.values) {
-        if (value.tensor.name == name) return &value;
-    }
-    return nullptr;
-}
-
-float DecodeFloat16(uint16_t bits) {
-    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
-    const uint32_t exponent = (bits >> 10) & 0x1fu;
-    const uint32_t fraction = bits & 0x03ffu;
-    uint32_t result = sign;
-    if (exponent == 0) {
-        if (fraction != 0) {
-            const float value = std::ldexp(static_cast<float>(fraction), -24);
-            return sign == 0 ? value : -value;
-        }
-    } else if (exponent == 0x1fu) {
-        result |= 0x7f800000u | (fraction << 13);
-    } else {
-        result |= ((exponent + 112u) << 23) | (fraction << 13);
-    }
-    float value = 0.0f;
-    std::memcpy(&value, &result, sizeof(value));
-    return value;
-}
-
 bool ReadTensor(const feather::Tensor& tensor, Snapshot* snapshot) {
     if (snapshot == nullptr || !tensor.IsInitialized() || tensor.numel() <= 0) return false;
     snapshot->dims = tensor.dims().data();
@@ -126,13 +98,11 @@ bool ReadTensor(const feather::Tensor& tensor, Snapshot* snapshot) {
                 value = tensor.data<float>()[index];
                 break;
             case feather::DataType::FP16:
-                value = DecodeFloat16(tensor.data<uint16_t>()[index]);
+                value = feather::HalfToFloat(tensor.data<uint16_t>()[index]);
                 break;
-            case feather::DataType::BF16: {
-                const uint32_t bits = static_cast<uint32_t>(tensor.data<feather::BFloat16>()[index].bits) << 16;
-                std::memcpy(&value, &bits, sizeof(value));
+            case feather::DataType::BF16:
+                value = feather::BFloat16ToFloat(tensor.data<feather::BFloat16>()[index].bits);
                 break;
-            }
             case feather::DataType::INT8: {
                 const float scale = quantization.scale_at(0);
                 const int32_t zero_point = quantization.zero_point_at(0);
@@ -288,9 +258,9 @@ void ValidateCandidateInt8Convs(const std::string& model_path, const feather::mo
     for (const auto& node : model.graph.nodes) {
         if (node.op_type != "Conv" && node.op_type != "Conv2D") continue;
         if (node.inputs.size() < 2 || node.outputs.size() != 1) continue;
-        const auto* input_desc = FindValue(model, node.inputs[0]);
-        const auto* weight_desc = FindValue(model, node.inputs[1]);
-        const auto* output_desc = FindValue(model, node.outputs[0]);
+        const auto* input_desc = feather::tools::FindValue(model, node.inputs[0]);
+        const auto* weight_desc = feather::tools::FindValue(model, node.inputs[1]);
+        const auto* output_desc = feather::tools::FindValue(model, node.outputs[0]);
         const auto input_it = snapshots.find(node.inputs[0]);
         const auto output_it = snapshots.find(node.outputs[0]);
         if (input_desc == nullptr || weight_desc == nullptr || output_desc == nullptr ||
@@ -453,7 +423,7 @@ bool RunModel(const std::string& path, const feather::demo::ImageData& image, fe
     if (!loader.Load(path)) return false;
     *model = loader.model();
     if (model->graph.inputs.empty() || model->graph.outputs.empty()) return false;
-    const auto* input = FindValue(*model, model->graph.inputs.front());
+    const auto* input = feather::tools::FindValue(*model, model->graph.inputs.front());
     if (input == nullptr || input->tensor.dims.size() != 4 ||
         (input->tensor.data_type != feather::DataType::FP32 && input->tensor.data_type != feather::DataType::FP16)) {
         return false;
@@ -463,37 +433,15 @@ bool RunModel(const std::string& path, const feather::demo::ImageData& image, fe
         shape.n != 1 || shape.c != 3 || shape.h <= 0 || shape.h != shape.w) {
         return false;
     }
-    feather::StaticGraph static_graph;
-    static_graph.SetKernelDevice(device);
-    static_graph.SetPassManager(nullptr);
-    if (static_graph.SetModel(*model) != 0) return false;
-    static_graph.SetPassManager(nullptr);
-    for (const auto& value : model->graph.values) {
-        if (!value.constant) continue;
-        auto tensor = loader.CreateWeightTensor(value.tensor.name);
-        if (tensor == nullptr || static_graph.SetTensor(value.tensor.name, std::move(tensor)) != 0) return false;
+    feather::tools::Int8ModelSession model_session;
+    if (!model_session.Open(loader, input->tensor, device).ok() ||
+        !model_session.Run(image, static_cast<int>(shape.h)).ok()) {
+        return false;
     }
-    auto input_tensor = std::make_shared<feather::Tensor>(input->tensor.dims);
-    input_tensor->set_layout(input->tensor.layout);
-    input_tensor->set_data_type(input->tensor.data_type);
-    if (input->tensor.data_type == feather::DataType::FP16) {
-        (void)input_tensor->mutable_data<uint16_t>();
-    } else {
-        (void)input_tensor->mutable_data<float>();
-    }
-    if (static_graph.SetTensor(model->graph.inputs.front(), input_tensor) != 0 || static_graph.Build() != 0) return false;
-    feather::RuntimeGraph runtime_graph;
-    runtime_graph.SetThreadMode(feather::RuntimeThreadMode::kSerialGraph);
-    feather::GraphLowering lowering;
-    if (lowering.Lower(static_graph, &runtime_graph) != 0) return false;
-    feather::demo::LetterboxInfo letterbox;
-    if (feather::demo::PreprocessImageToTensor(image, static_cast<int>(shape.h), input->tensor.data_type,
-                                               input_tensor.get(), &letterbox) != 0) return false;
-    if (runtime_graph.Run() != 0) return false;
     snapshots->clear();
     for (const auto& value : model->graph.values) {
         if (value.constant) continue;
-        const auto tensor = runtime_graph.GetTensor(value.tensor.name);
+        const auto tensor = model_session.ObservedTensor(value);
         if (tensor == nullptr) continue;
         Snapshot snapshot;
         if (ReadTensor(*tensor, &snapshot)) (*snapshots)[value.tensor.name] = std::move(snapshot);

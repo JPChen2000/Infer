@@ -61,8 +61,6 @@ struct SessionMemoryUsage {
     size_t arena_bytes{0};
 };
 
-class ExecutionSession;
-
 // A snapshot of optimized semantics, fixed tensor descriptors and parameter
 // recipes. It owns no mutable execution kernels, stream or activation arena.
 class CompiledGraph {

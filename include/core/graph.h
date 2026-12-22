@@ -37,7 +37,6 @@ namespace kernel { namespace cuda_detail { class CudaExecutionContext; } }
 #endif
 
 using ValueId = uint32_t;
-constexpr ValueId kInvalidValueId = static_cast<ValueId>(-1);
 
 struct RuntimeProfileSummary {
     std::string node_name;
@@ -111,7 +110,6 @@ class RuntimeGraph {
     void Clear();
     void AddNode(RuntimeNode node);
     ValueId GetOrCreateValueId(const std::string& name);
-    ValueId GetValueId(const std::string& name) const;
     int32_t Finalize();
     Status FinalizeStatus();
     size_t NodeSize() const;

@@ -443,26 +443,28 @@ TEST(qwen_gemm_argmax_test, CudaFusedGemvCoversMultipleCandidateBlocks) {
 }
 #endif
 
-TEST(qwen_gemm_argmax_test, QwenPassReplacesOnlyFinalLogitsGemm) {
+TEST(qwen_gemm_argmax_test, DefaultPipelineFusesTerminalGemmForAnyModelAndOutputName) {
     feather::model::ModelDesc model;
-    model.name = "qwen_argmax_fixture";
-    model.graph.name = "decode";
-    model.graph.outputs = {"logits"};
+    model.name = "generic_decoder_fixture";
+    model.graph.name = "main";
+    model.graph.outputs = {"scores"};
     model.graph.values = {
         {feather::model::TensorDesc{"hidden", {1, 2}, feather::DataType::BF16}, false},
         {feather::model::TensorDesc{"lm_head", {3, 2}, feather::DataType::BF16}, true},
-        {feather::model::TensorDesc{"logits", {1, 3}, feather::DataType::BF16}, false},
+        {feather::model::TensorDesc{"scores", {1, 3}, feather::DataType::BF16}, false},
     };
     feather::model::NodeDesc logits;
     logits.name = "lm_head_gemm";
     logits.op_type = "Gemm";
     logits.inputs = {"hidden", "lm_head"};
-    logits.outputs = {"logits"};
+    logits.outputs = {"scores"};
     logits.attributes["transB"] = int64_t{1};
     model.graph.nodes = {logits};
 
+    feather::PassManagerOptions options;
+    options.terminal_argmax_outputs.insert("scores");
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    graph.SetPassManager(feather::CreateDefaultPassManager(options));
     ASSERT_EQ(graph.SetModel(model), 0);
     graph.SetKernelDevice(feather::DeviceType::X86);
     ASSERT_EQ(graph.SetTensor("hidden", MakeBf16({1.0f, 2.0f}, {1, 2})), 0);
@@ -472,7 +474,39 @@ TEST(qwen_gemm_argmax_test, QwenPassReplacesOnlyFinalLogitsGemm) {
     const auto* node = graph.GetNode("lm_head_gemm");
     ASSERT_NE(node, nullptr);
     EXPECT_EQ(node->op_type, "QwenGemmArgmax");
-    EXPECT_EQ(graph.GetTensor("logits")->data_type(), feather::DataType::INT64);
+    EXPECT_EQ(graph.GetTensor("scores")->data_type(), feather::DataType::INT64);
+}
+
+TEST(qwen_gemm_argmax_test, DefaultPipelineLeavesTerminalGemmUnlessArgmaxIsRequested) {
+    feather::model::ModelDesc model;
+    model.name = "generic_decoder_fixture";
+    model.graph.name = "main";
+    model.graph.outputs = {"scores"};
+    model.graph.values = {
+        {feather::model::TensorDesc{"hidden", {1, 2}, feather::DataType::BF16}, false},
+        {feather::model::TensorDesc{"lm_head", {3, 2}, feather::DataType::BF16}, true},
+        {feather::model::TensorDesc{"scores", {1, 3}, feather::DataType::BF16}, false},
+    };
+    feather::model::NodeDesc gemm;
+    gemm.name = "projection";
+    gemm.op_type = "Gemm";
+    gemm.inputs = {"hidden", "lm_head"};
+    gemm.outputs = {"scores"};
+    gemm.attributes["transB"] = int64_t{1};
+    model.graph.nodes = {gemm};
+
+    feather::StaticGraph graph;
+    ASSERT_EQ(graph.SetModel(model), 0);
+    graph.SetKernelDevice(feather::DeviceType::X86);
+    ASSERT_EQ(graph.SetTensor("hidden", MakeBf16({1.0f, 2.0f}, {1, 2})), 0);
+    ASSERT_EQ(graph.SetTensor("lm_head", MakeBf16({1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f}, {3, 2})), 0);
+    ASSERT_EQ(graph.Build(), 0);
+    ASSERT_EQ(graph.ApplyPasses(), 0);
+
+    const auto* node = graph.GetNode("projection");
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->op_type, "Gemm");
+    EXPECT_EQ(graph.GetTensor("scores")->data_type(), feather::DataType::BF16);
 }
 
 TEST(qwen_gemm_argmax_test, QwenPassLeavesBiasedLogitsGemmUnchanged) {
@@ -495,7 +529,9 @@ TEST(qwen_gemm_argmax_test, QwenPassLeavesBiasedLogitsGemmUnchanged) {
     model.graph.nodes = {logits};
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     ASSERT_EQ(graph.SetModel(model), 0);
     graph.SetKernelDevice(feather::DeviceType::X86);
     ASSERT_EQ(graph.SetTensor("hidden", MakeBf16({1.0f, 2.0f}, {1, 2})), 0);
@@ -544,7 +580,9 @@ TEST(qwen_gemm_argmax_test, QwenPassFusesFp8GemmCastIntoArgmax) {
     model.graph.nodes = {gemm, cast};
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     ASSERT_EQ(graph.SetModel(model), 0);
     graph.SetKernelDevice(feather::DeviceType::X86);
     ASSERT_EQ(graph.SetTensor("hidden_fp8", MakeFp8<feather::DataType::FP8E4M3>({1.0f, 2.0f}, {1, 2}, 0.25f)), 0);
@@ -554,7 +592,8 @@ TEST(qwen_gemm_argmax_test, QwenPassFusesFp8GemmCastIntoArgmax) {
               0);
     ASSERT_EQ(graph.Build(), 0);
     auto passes = std::make_shared<feather::PassManager>();
-    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>());
+    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>(
+        std::unordered_set<std::string>{"logits"}));
     graph.SetPassManager(passes);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 
@@ -625,7 +664,9 @@ TEST(qwen_gemm_argmax_test, QwenPassKeepsCudaFp8LinearAsGenericOps) {
     model.graph.nodes = {input_cast, projection, output_cast};
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     graph.SetKernelDevice(feather::DeviceType::CUDA);
     ASSERT_EQ(graph.SetModel(model), 0);
     ASSERT_EQ(graph.SetTensor("input_bf16", MakeBf16({1.0f, -2.0f}, {1, 2})), 0);
@@ -708,7 +749,9 @@ TEST(qwen_gemm_argmax_test, QwenPassKeepsFp8LogitsGemmUnfusedOnCuda) {
     model.graph.nodes = {gemm, cast};
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     graph.SetKernelDevice(feather::DeviceType::CUDA);
     ASSERT_EQ(graph.SetModel(model), 0);
     ASSERT_EQ(graph.SetTensor("hidden_fp8", MakeFp8<feather::DataType::FP8E4M3>({1.0f, 2.0f}, {1, 2}, 0.25f)), 0);
@@ -719,7 +762,8 @@ TEST(qwen_gemm_argmax_test, QwenPassKeepsFp8LogitsGemmUnfusedOnCuda) {
     ASSERT_EQ(graph.Build(), 0);
 
     auto passes = std::make_shared<feather::PassManager>();
-    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>());
+    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>(
+        std::unordered_set<std::string>{"logits"}));
     graph.SetPassManager(passes);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 
@@ -762,7 +806,9 @@ TEST(qwen_gemm_argmax_test, QwenPassLowersFinalLogitsGemmToCuda) {
     model.graph.nodes = {logits};
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     graph.SetKernelDevice(feather::DeviceType::CUDA);
     ASSERT_EQ(graph.SetModel(model), 0);
     ASSERT_EQ(graph.SetTensor("hidden", MakeBf16({1.0f, 2.0f}, {1, 2})), 0);
@@ -770,7 +816,8 @@ TEST(qwen_gemm_argmax_test, QwenPassLowersFinalLogitsGemmToCuda) {
     ASSERT_EQ(graph.Build(), 0);
 
     auto passes = std::make_shared<feather::PassManager>();
-    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>());
+    passes->AddPass(std::make_unique<feather::QwenGemmArgmaxFusionPass>(
+        std::unordered_set<std::string>{"logits"}));
     graph.SetPassManager(passes);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 

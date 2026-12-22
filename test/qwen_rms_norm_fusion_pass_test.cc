@@ -178,13 +178,12 @@ void BindInputs(StaticGraph* graph, bool direct_fp32_input) {
 TEST(qwen_rms_norm_fusion_pass_test, FusesBf16RmsNormChainIntoSingleOperator) {
     StaticGraph graph;
     graph.SetKernelDevice(DeviceType::X86);
-    ASSERT_EQ(graph.SetModel(BuildRmsNormModel(false, false)), 0);
+    auto model = BuildRmsNormModel(false, false);
+    model.name = "generic_transformer_fixture";
+    model.graph.name = "main";
+    ASSERT_EQ(graph.SetModel(model), 0);
     BindInputs(&graph, false);
     ASSERT_EQ(graph.Build(), 0);
-
-    auto passes = std::make_shared<PassManager>();
-    passes->AddPass(std::make_unique<feather::QwenRmsNormFusionPass>());
-    graph.SetPassManager(passes);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 
     ASSERT_EQ(graph.NodeSize(), 1U);

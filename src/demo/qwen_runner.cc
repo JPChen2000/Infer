@@ -923,7 +923,10 @@ int32_t QwenExecutionPlan::Build(std::shared_ptr<const QwenModelResources> resou
 
     static_graph_ = StaticGraph();
     static_graph_.SetKernelDevice(backend_device_);
-    static_graph_.SetPassManager(CreateQwenPassManager(!load_options_.retain_logits));
+    PassManagerOptions pass_options;
+    if (!load_options_.retain_logits) pass_options.terminal_argmax_outputs.insert("logits");
+    for (const auto& binding : states_) pass_options.state_outputs_allowing_alias.insert(binding.output_name);
+    static_graph_.SetPassManager(CreateDefaultPassManager(std::move(pass_options)));
     session_.reset();
     compiled_graph_.reset();
     Runtime().Clear();

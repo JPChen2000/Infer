@@ -29,7 +29,6 @@ namespace feather {
 
 namespace operators {
 void RegisterBuiltinOperators();
-void EnsureBuiltinOperatorsRegistered();
 }
 
 class OperatorRegistry {

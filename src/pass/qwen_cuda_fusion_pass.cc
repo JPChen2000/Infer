@@ -3,7 +3,6 @@
 #include "pass/qwen_cuda_fusion_pass.h"
 
 #include <algorithm>
-#include <cctype>
 #include <unordered_set>
 #include "core/static_graph.h"
 #include "src/operator/qwen_fused_ops.h"
@@ -401,9 +400,6 @@ const std::string& QwenCudaFusionPass::name() const {
 int32_t QwenCudaFusionPass::Run(StaticGraph* graph) {
     if (!graph) return -1;
     if (!SupportsDevice(graph->KernelDevice())) return 0;
-    auto model_name = graph->model().name+" "+graph->model().graph.name;
-    std::transform(model_name.begin(),model_name.end(),model_name.begin(),[](unsigned char c) { return std::tolower(c); });
-    if (model_name.find("qwen") == std::string::npos) return 0;
     // Snapshot names: rebuilding a matched operator invalidates node references.
     std::vector<std::string> names;
     for (const auto& node : graph->nodes()) if (!node.removed) names.push_back(node.name);

@@ -15,13 +15,13 @@
 
 #include "pass/graph_pass.h"
 #include <unordered_set>
+#include <utility>
 
 #include "pass/dead_node_elimination_pass.h"
 #include "pass/identity_elimination_pass.h"
 #include "pass/matmul_add_fusion_pass.h"
 #include "pass/qwen_gated_delta_fusion_pass.h"
 #include "pass/qwen_depthwise_conv_fusion_pass.h"
-#include "pass/qwen_matmul_add_fusion_pass.h"
 #include "pass/qwen_gemm_argmax_fusion_pass.h"
 #include "pass/qwen_rms_norm_fusion_pass.h"
 #include "pass/qwen_cuda_fusion_pass.h"
@@ -32,7 +32,6 @@
 #include "pass/sigmoid_mul_fusion_pass.h"
 #include "pass/yolo_decode_fusion_pass.h"
 #include "core/static_graph.h"
-#include "util/logger.h"
 
 namespace feather {
 
@@ -67,40 +66,22 @@ Status PassManager::RunStatus(StaticGraph* graph) const {
     return Status::Ok();
 }
 
-std::shared_ptr<PassManager> CreateDefaultPassManager() {
+std::shared_ptr<PassManager> CreateDefaultPassManager(PassManagerOptions options) {
     auto manager = std::make_shared<PassManager>();
     manager->AddPass(std::make_unique<SigmoidMulFusionPass>());
     manager->AddPass(std::make_unique<MatMulAddFusionPass>());
-    manager->AddPass(std::make_unique<IdentityEliminationPass>());
-    manager->AddPass(std::make_unique<ReshapeChainEliminationPass>());
-    manager->AddPass(std::make_unique<NoOpEliminationPass>());
-    manager->AddPass(std::make_unique<DeadNodeEliminationPass>());
-    return manager;
-}
-
-std::shared_ptr<PassManager> CreateQwenPassManager(bool fuse_logits_argmax) {
-    auto manager = std::make_shared<PassManager>();
-    manager->AddPass(std::make_unique<SigmoidMulFusionPass>());
-    manager->AddPass(std::make_unique<MatMulAddFusionPass>());
-    manager->AddPass(std::make_unique<QwenMatMulAddFusionPass>());
-    if (fuse_logits_argmax) manager->AddPass(std::make_unique<QwenGemmArgmaxFusionPass>());
+    manager->AddPass(std::make_unique<QwenGemmArgmaxFusionPass>(std::move(options.terminal_argmax_outputs)));
     manager->AddPass(std::make_unique<QwenGatedDeltaFusionPass>());
     manager->AddPass(std::make_unique<QwenDepthwiseConvFusionPass>());
     manager->AddPass(std::make_unique<QwenRmsNormFusionPass>());
     manager->AddPass(std::make_unique<QwenCudaFusionPass>());
+    manager->AddPass(std::make_unique<ResizeConcatFusionPass>());
+    manager->AddPass(std::make_unique<YoloDecodeFusionPass>());
     manager->AddPass(std::make_unique<IdentityEliminationPass>());
     manager->AddPass(std::make_unique<ReshapeChainEliminationPass>());
     manager->AddPass(std::make_unique<NoOpEliminationPass>());
     manager->AddPass(std::make_unique<DeadNodeEliminationPass>());
-    manager->AddPass(std::make_unique<QwenStateOutputAliasPass>());
-    return manager;
-}
-
-std::shared_ptr<PassManager> CreateYoloPassManager() {
-    auto manager = CreateDefaultPassManager();
-    manager->AddPass(std::make_unique<ResizeConcatFusionPass>());
-    manager->AddPass(std::make_unique<YoloDecodeFusionPass>());
-    manager->AddPass(std::make_unique<DeadNodeEliminationPass>());
+    manager->AddPass(std::make_unique<QwenStateOutputAliasPass>(std::move(options.state_outputs_allowing_alias)));
     return manager;
 }
 

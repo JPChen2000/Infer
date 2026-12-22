@@ -42,7 +42,7 @@ StaticGraph 的构图和优化阶段采用延迟分配：Tensor 元数据与逻�
 
 Build 成功后保存 Tensor 对象和 shape/dtype/layout/量化描述的快照，Compile 与 ApplyPasses 入口拒绝构图后直接替换句柄或改写描述。修改相同 Tensor 的普通输入数据或存储仍可编译；改变句柄或描述需重新 Build。Pass 通过受支持的重建接口同步修改描述与 Kernel，成功后保存新快照。声明的输出 dtype 与算子推导结果冲突时在构建阶段返回错误，避免首次执行改写类型、后续执行才失败。
 
-GraphLowering::Lower 接受 const StaticGraph，复制 Kernel 实例及其参数，不再通过 DetachKernel 消耗源图，可以重复 lowering。此兼容接口继续引用调用者绑定的 Tensor，因此两个旧 RuntimeGraph 并不保证激活隔离；独立请求应使用 CompiledGraph::CreateSession。
+GraphLowering::Lower 接受 const StaticGraph，复制 Kernel 实例及其参数，不再通过 DetachKernel 消耗源图，可以重复 lowering。此兼容接口继续引用调用者绑定的 Tensor，因此两个旧 RuntimeGraph 并不保证激活隔离；独立请求应使用 CompiledGraph::CreateSession。INT8 校准、比较和追踪工具也使用该会话入口。工具保持原图节点并关闭激活复用，确保运行结束后可读取中间结果。
 
 ## Storage 和内存计划
 
@@ -96,7 +96,7 @@ KernelRequest 传递设备、dtype、layout、Tensor 描述、节点属性来源
 
 OperatorRegistry 的注册表在锁内取得不可变 Builder 的共享所有权，在锁外执行构造函数及销毁被替换的 Builder。并发注册不会释放正在执行的 callable，构造函数及其捕获对象析构期间可以再次注册/创建算子。
 
-CreateDefaultPassManager 只包含通用 Pass；CreateQwenPassManager 与 CreateYoloPassManager 显式加入模型专用优化。Pass 可以声明 Requires 和 SupportsDevice；PassManager 检查前置依赖，并在每个 Pass 后验证活跃图的生产者、来源、输出和无环约束。Status 包含失败 Pass 或运行节点的上下文；整数返回值保留为兼容包装。
+CreateDefaultPassManager 按固定顺序注册全部内置图模式 Pass。各 Pass 根据图拓扑、节点属性、Tensor 描述符和设备能力决定是否改写。常规模型使用默认选项，Qwen Runner 显式传入终端 ArgMax 和状态别名选项。调用方通过 PassManagerOptions 声明允许改写为 ArgMax 的终端输出，以及允许消除 Identity 转发的状态输出。状态别名要求源和输出的形状、类型、布局及量化参数一致。MatMul 与 Add 共用一个融合 Pass，支持二维矩阵 bias 和批量投影的向量 bias。死节点消除保留声明了可写输入的算子，即使其输出未被消费。Pass 可以声明 Requires 和 SupportsDevice。PassManager 检查前置依赖，并在每个 Pass 后验证活跃图的生产者、来源、输出和无环约束。Status 包含失败 Pass 或运行节点的上下文，整数返回值保留为兼容包装。
 
 ## 算子语义与兼容入口
 

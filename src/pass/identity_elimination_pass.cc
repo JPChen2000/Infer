@@ -56,6 +56,12 @@ int32_t IdentityEliminationPass::Run(StaticGraph* graph) {
         if (IsGraphOutput(*graph, output_name)) {
             continue;
         }
+        const auto input = graph->GetTensor(input_name);
+        const auto output = graph->GetTensor(output_name);
+        if (!input || !output || input->dims() != output->dims() || input->data_type() != output->data_type() ||
+            input->layout() != output->layout() || !HasSameQuantization(input->quantization(), output->quantization())) {
+            continue;
+        }
         const auto users = graph->GetUsers(output_name);
         bool ok = true;
         for (const auto& user : users) {

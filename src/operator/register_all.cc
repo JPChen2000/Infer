@@ -142,7 +142,5 @@ void RegisterBuiltinOperators() {
     EnsureBlockQuantizedLinearOperatorRegistered();
 }
 
-void EnsureBuiltinOperatorsRegistered() { RegisterBuiltinOperators(); }
-
 }  // namespace operators
 }  // namespace feather

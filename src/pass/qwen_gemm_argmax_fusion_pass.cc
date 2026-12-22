@@ -15,10 +15,9 @@
 
 #include "pass/qwen_gemm_argmax_fusion_pass.h"
 
-#include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <string>
+#include <utility>
 
 #include "core/static_graph.h"
 #include "util/types.h"
@@ -27,13 +26,6 @@ namespace feather {
 namespace {
 
 const std::string kPassName = "QwenGemmArgmaxFusionPass";
-
-bool IsQwenModel(const StaticGraph& graph) {
-    std::string name = graph.model().name + " " + graph.model().graph.name;
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return name.find("qwen") != std::string::npos;
-}
 
 const model::NodeDesc* FindModelNode(const StaticGraph& graph, const std::string& name) {
     for (const auto& node : graph.model().graph.nodes) {
@@ -62,9 +54,9 @@ bool IsFloatAttribute(const model::NodeDesc& node, const std::string& key, float
     return value != nullptr && std::fabs(*value - expected) <= 1.0e-6f;
 }
 
-bool IsFinalQwenLogitsGemm(const StaticGraph& graph, const StaticNode& node) {
+bool IsFinalOutputGemm(const StaticGraph& graph, const StaticNode& node) {
     if (node.removed || node.op_type != "Gemm" || node.inputs.size() != 2 || node.outputs.size() != 1 ||
-        node.outputs[0] != "logits" || !graph.IsGraphOutputValue("logits") || !graph.GetUsers("logits").empty()) {
+        !graph.IsGraphOutputValue(node.outputs[0]) || !graph.GetUsers(node.outputs[0]).empty()) {
         return false;
     }
     const auto* model_node = FindModelNode(graph, node.name);
@@ -87,11 +79,11 @@ bool IsFinalQwenLogitsGemm(const StaticGraph& graph, const StaticNode& node) {
 
 bool IsFp8Type(DataType dtype) { return dtype == DataType::FP8E4M3 || dtype == DataType::FP8E5M2; }
 
-bool IsFp8LogitsCast(const StaticGraph& graph, const StaticNode& cast, const StaticNode** gemm,
+bool IsFp8OutputCast(const StaticGraph& graph, const StaticNode& cast, const StaticNode** gemm,
                      float* output_scale) {
     if (gemm == nullptr || output_scale == nullptr || cast.removed || cast.op_type != "Cast" ||
-        cast.inputs.size() != 1 || cast.outputs.size() != 1 || cast.outputs[0] != "logits" ||
-        !graph.IsGraphOutputValue("logits") || !graph.GetUsers("logits").empty()) {
+        cast.inputs.size() != 1 || cast.outputs.size() != 1 ||
+        !graph.IsGraphOutputValue(cast.outputs[0]) || !graph.GetUsers(cast.outputs[0]).empty()) {
         return false;
     }
     const auto* cast_model_node = FindModelNode(graph, cast.name);
@@ -137,19 +129,24 @@ bool IsFp8LogitsCast(const StaticGraph& graph, const StaticNode& cast, const Sta
 
 }  // namespace
 
+QwenGemmArgmaxFusionPass::QwenGemmArgmaxFusionPass(
+    std::unordered_set<std::string> terminal_argmax_outputs)
+    : terminal_argmax_outputs_(std::move(terminal_argmax_outputs)) {}
+
 const std::string& QwenGemmArgmaxFusionPass::name() const { return kPassName; }
 
 int32_t QwenGemmArgmaxFusionPass::Run(StaticGraph* graph) {
     if (graph == nullptr) {
         return -1;
     }
-    if (!IsQwenModel(*graph) ||
-        (graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA)) {
+    if (graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) {
         return 0;
     }
     for (const auto& node : graph->nodes()) {
-        if (IsFinalQwenLogitsGemm(*graph, node)) {
-            if (!graph->SetValueDataType("logits", DataType::INT64) ||
+        if (IsFinalOutputGemm(*graph, node)) {
+            const auto& output = node.outputs[0];
+            if (!terminal_argmax_outputs_.count(output)) continue;
+            if (!graph->SetValueDataType(output, DataType::INT64) ||
                 !graph->ReplaceNodeOp(node.name, "QwenGemmArgmax", {node.inputs[0], node.inputs[1]})) {
                 return -1;
             }
@@ -158,7 +155,8 @@ int32_t QwenGemmArgmaxFusionPass::Run(StaticGraph* graph) {
 
         const StaticNode* gemm = nullptr;
         float output_scale = 1.0f;
-        if (!IsFp8LogitsCast(*graph, node, &gemm, &output_scale)) {
+        if (!IsFp8OutputCast(*graph, node, &gemm, &output_scale) ||
+            !terminal_argmax_outputs_.count(node.outputs[0])) {
             continue;
         }
         if (graph->KernelDevice() == DeviceType::CUDA) {
@@ -172,7 +170,7 @@ int32_t QwenGemmArgmaxFusionPass::Run(StaticGraph* graph) {
         replacement.inputs = {gemm->inputs[0], gemm->inputs[1]};
         replacement.outputs = node.outputs;
         replacement.attributes["output_scale"] = output_scale;
-        if (!graph->SetValueDataType("logits", DataType::INT64) ||
+        if (!graph->SetValueDataType(node.outputs[0], DataType::INT64) ||
             !graph->ReplaceNodeDesc(replacement) || !graph->RemoveNode(gemm->name)) {
             return -1;
         }

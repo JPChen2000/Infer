@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,12 +28,12 @@
 #include "pass/matmul_add_fusion_pass.h"
 #include "pass/qwen_depthwise_conv_fusion_pass.h"
 #include "pass/qwen_gated_delta_fusion_pass.h"
-#include "pass/qwen_matmul_add_fusion_pass.h"
 #include "pass/qwen_state_output_alias_pass.h"
 #include "pass/no_op_elimination_pass.h"
 #include "pass/resize_concat_fusion_pass.h"
 #include "pass/reshape_chain_elimination_pass.h"
 #include "pass/sigmoid_mul_fusion_pass.h"
+#include "core/execution_plan.h"
 #include "core/graph_lowering.h"
 #include "core/static_graph.h"
 #include "core/tensor.h"
@@ -49,7 +50,6 @@ using feather::IdentityEliminationPass;
 using feather::MatMulAddFusionPass;
 using feather::QwenDepthwiseConvFusionPass;
 using feather::QwenGatedDeltaFusionPass;
-using feather::QwenMatMulAddFusionPass;
 using feather::QwenStateOutputAliasPass;
 using feather::NoOpEliminationPass;
 using feather::PassManager;
@@ -1340,6 +1340,55 @@ TEST(static_graph_pass_test, DeadNodeEliminationPassRemovesUnusedTailNodes) {
     EXPECT_EQ(graph.GetNode("relu0"), nullptr);
 }
 
+TEST(static_graph_pass_test, DefaultPipelinePreservesCacheWritesWhenAttentionResultIsUnused) {
+    ModelDesc model;
+    model.graph.inputs = {"query", "key", "value", "key_cache", "value_cache", "position"};
+    model.graph.outputs = {"key_cache"};
+    model.graph.nodes = {{"attention", "CachedAttention", "", model.graph.inputs, {"attention_out"}, {}}};
+    for (const auto& name : {"query", "key", "value", "attention_out"}) {
+        ValueDesc value;
+        value.tensor = {name, {1, 1, 1, 1}, DataType::FP32};
+        model.graph.values.push_back(value);
+    }
+    for (const auto& name : {"key_cache", "value_cache"}) {
+        ValueDesc value;
+        value.tensor = {name, {1, 1, 2, 1}, DataType::FP32};
+        model.graph.values.push_back(value);
+    }
+    ValueDesc position_desc;
+    position_desc.tensor = {"position", {1}, DataType::INT64};
+    model.graph.values.push_back(position_desc);
+
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::COMMON);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    for (const auto& name : {"query", "key", "value"}) {
+        auto tensor = std::make_shared<Tensor>();
+        tensor->Assign<float>({7.0f}, {1, 1, 1, 1});
+        ASSERT_EQ(graph.SetTensor(name, tensor), 0);
+    }
+    for (const auto& name : {"key_cache", "value_cache"}) {
+        auto tensor = std::make_shared<Tensor>();
+        tensor->Assign<float>({0.0f, 0.0f}, {1, 1, 2, 1});
+        ASSERT_EQ(graph.SetTensor(name, tensor), 0);
+    }
+    auto position = std::make_shared<Tensor>();
+    position->Assign<int64_t>({0}, {1});
+    ASSERT_EQ(graph.SetTensor("position", position), 0);
+    const auto built = graph.BuildStatus();
+    ASSERT_TRUE(built.ok()) << built.message();
+    ASSERT_TRUE(graph.ApplyPassesStatus().ok());
+
+    std::shared_ptr<const feather::CompiledGraph> compiled;
+    ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<feather::ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    ASSERT_TRUE(session->Run().ok());
+    std::shared_ptr<Tensor> result;
+    ASSERT_TRUE(session->ReadOutput("key_cache", &result).ok());
+    EXPECT_FLOAT_EQ(result->data<float>()[0], 7.0f);
+}
+
 TEST(static_graph_pass_test, SigmoidMulFusionPassRewritesSiluPattern) {
     StaticGraph graph;
     ASSERT_EQ(graph.SetModel(BuildSigmoidMulModelDesc(false)), 0);
@@ -1415,7 +1464,7 @@ TEST(static_graph_pass_test, IdentityEliminationPassPreservesGraphOutputIdentity
     EXPECT_NE(graph.GetNode("identity0"), nullptr);
 }
 
-TEST(static_graph_pass_test, QwenStateOutputAliasPassRemovesOnlyExplicitX86StateRelay) {
+TEST(static_graph_pass_test, DefaultPipelineDoesNotInferStateOutputFromItsName) {
     StaticGraph graph;
     graph.SetKernelDevice(DeviceType::X86);
     ASSERT_EQ(graph.SetModel(BuildQwenStateOutputIdentityModelDesc()), 0);
@@ -1425,17 +1474,77 @@ TEST(static_graph_pass_test, QwenStateOutputAliasPassRemovesOnlyExplicitX86State
     ASSERT_EQ(graph.SetTensor("cache_state", state), 0);
     ASSERT_EQ(graph.Build(), 0);
 
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenStateOutputAliasPass>());
-    pass_manager->AddPass(std::make_unique<DeadNodeEliminationPass>());
-    graph.SetPassManager(pass_manager);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 
     EXPECT_EQ(graph.NodeSize(), 1U);
+    EXPECT_EQ(graph.GetNode("state_producer"), nullptr);
+    EXPECT_EQ(graph.GetProducer("next_cache_state"), "state_output");
+    EXPECT_NE(graph.GetTensor("next_cache_state"), graph.GetTensor("cache_state"));
+}
+
+TEST(static_graph_pass_test, OutputAliasRejectsDifferentQuantization) {
+    auto model = BuildQwenStateOutputIdentityModelDesc();
+    model.graph.nodes.erase(model.graph.nodes.begin());
+    model.graph.nodes.front().inputs = {"cache_state"};
+    for (auto& value : model.graph.values) {
+        value.tensor.data_type = DataType::INT8;
+        value.tensor.quantization.enabled = true;
+        value.tensor.quantization.scale = value.tensor.name == "next_cache_state" ? 0.5f : 0.25f;
+    }
+
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::X86);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    auto state = std::make_shared<Tensor>();
+    state->Assign<int8_t>({1, 2, 3, 4}, {1, 4});
+    state->set_quantization(model.graph.values.front().tensor.quantization);
+    ASSERT_EQ(graph.SetTensor("cache_state", state), 0);
+    ASSERT_TRUE(graph.BuildStatus().ok());
+
+    EXPECT_FALSE(graph.RemoveNodeWithOutputAlias("state_output"));
+    feather::PassManagerOptions options;
+    options.state_outputs_allowing_alias.insert("next_cache_state");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(options)));
+    ASSERT_TRUE(graph.ApplyPassesStatus().ok());
+    EXPECT_EQ(graph.GetProducer("next_cache_state"), "state_output");
+    EXPECT_FLOAT_EQ(graph.GetTensor("next_cache_state")->quantization_scale(), 0.5f);
+}
+
+TEST(static_graph_pass_test, ExplicitStateAliasKeepsUpstreamIdentityThatRequantizes) {
+    auto model = BuildQwenStateOutputIdentityModelDesc();
+    for (auto& value : model.graph.values) {
+        value.tensor.data_type = DataType::INT8;
+        value.tensor.quantization.enabled = true;
+        value.tensor.quantization.scale = value.tensor.name == "cache_state" ? 0.25f : 0.5f;
+    }
+
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::X86);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    auto state = std::make_shared<Tensor>();
+    state->Assign<int8_t>({2, 4, 6, 8}, {1, 4});
+    state->set_quantization(model.graph.values.front().tensor.quantization);
+    ASSERT_EQ(graph.SetTensor("cache_state", state), 0);
+    feather::PassManagerOptions options;
+    options.state_outputs_allowing_alias.insert("next_cache_state");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(options)));
+    ASSERT_TRUE(graph.BuildStatus().ok());
+    const auto optimized = graph.ApplyPassesStatus();
+    ASSERT_TRUE(optimized.ok()) << optimized.message();
+
     EXPECT_NE(graph.GetNode("state_producer"), nullptr);
     EXPECT_EQ(graph.GetNode("state_output"), nullptr);
-    EXPECT_EQ(graph.GetProducer("next_cache_state"), "");
-    EXPECT_EQ(graph.GetTensor("next_cache_state"), graph.GetTensor("state_raw"));
+    EXPECT_TRUE(graph.GetTensor("next_cache_state") == graph.GetTensor("state_raw"));
+    std::shared_ptr<const feather::CompiledGraph> compiled;
+    ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<feather::ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    ASSERT_TRUE(session->Run().ok());
+    std::shared_ptr<Tensor> output;
+    ASSERT_TRUE(session->ReadOutput("next_cache_state", &output).ok());
+    EXPECT_FLOAT_EQ(output->quantization_scale(), 0.5f);
+    EXPECT_EQ(output->data<int8_t>()[0], 1);
+    EXPECT_EQ(output->data<int8_t>()[3], 4);
 }
 
 #ifdef FEATHER_WITH_CUDA
@@ -1450,7 +1559,8 @@ TEST(static_graph_pass_test, QwenStateOutputAliasPassRemovesExplicitCudaStateRel
     ASSERT_EQ(graph.Build(), 0);
 
     auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenStateOutputAliasPass>());
+    pass_manager->AddPass(std::make_unique<QwenStateOutputAliasPass>(
+        std::unordered_set<std::string>{"next_cache_state"}));
     pass_manager->AddPass(std::make_unique<DeadNodeEliminationPass>());
     graph.SetPassManager(pass_manager);
     ASSERT_EQ(graph.ApplyPasses(), 0);
@@ -1499,14 +1609,53 @@ TEST(static_graph_pass_test, MatMulAddFusionPassSkipsWhenMatMulOutputIsGraphOutp
     EXPECT_EQ(add->op_type, "Add");
 }
 
-TEST(static_graph_pass_test, QwenMatMulAddFusionPassRewritesSingletonResidual) {
+TEST(static_graph_pass_test, DefaultPipelineFusesMatMulAddWithMatrixBias) {
+    auto model = BuildMatMulAddModelDesc();
+    model.graph.values[2].tensor.dims = {2, 4};
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::COMMON);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    BindMatMulAddInputs(&graph);
+    graph.GetTensor("bias")->Assign<float>({0.5f, -1, 1.5f, 0, -1, 2, 4, -3}, {2, 4});
+    ASSERT_TRUE(graph.BuildStatus().ok());
+    ASSERT_TRUE(graph.ApplyPassesStatus().ok());
+    ASSERT_NE(graph.GetNode("add0"), nullptr);
+    EXPECT_EQ(graph.GetNode("add0")->op_type, "Gemm");
+
+    std::shared_ptr<const feather::CompiledGraph> compiled;
+    ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<feather::ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    ASSERT_TRUE(session->Run().ok());
+    std::shared_ptr<Tensor> output;
+    ASSERT_TRUE(session->ReadOutput("output", &output).ok());
+    EXPECT_FLOAT_EQ(output->data<float>()[0], 4.5f);
+    EXPECT_FLOAT_EQ(output->data<float>()[7], 35.0f);
+}
+
+TEST(static_graph_pass_test, DefaultPipelinePreservesAddOfProjectionToItself) {
+    auto model = BuildMatMulAddModelDesc();
+    model.graph.nodes[1].inputs = {"matmul_out", "matmul_out"};
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::COMMON);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    BindMatMulAddInputs(&graph);
+    ASSERT_TRUE(graph.BuildStatus().ok());
+    const auto optimized = graph.ApplyPassesStatus();
+    ASSERT_TRUE(optimized.ok()) << optimized.message();
+    ASSERT_NE(graph.GetNode("matmul0"), nullptr);
+    ASSERT_NE(graph.GetNode("add0"), nullptr);
+    EXPECT_EQ(graph.GetNode("add0")->op_type, "Add");
+}
+
+TEST(static_graph_pass_test, MatMulAddFusionPassRewritesSingletonResidual) {
     StaticGraph graph;
     ASSERT_EQ(graph.SetModel(BuildQwenMatMulAddModelDesc()), 0);
     BindQwenMatMulAddInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
 
     auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenMatMulAddFusionPass>());
+    pass_manager->AddPass(std::make_unique<MatMulAddFusionPass>());
     graph.SetPassManager(pass_manager);
 
     ASSERT_EQ(graph.ApplyPasses(), 0);
@@ -1518,7 +1667,7 @@ TEST(static_graph_pass_test, QwenMatMulAddFusionPassRewritesSingletonResidual) {
     EXPECT_EQ(fused->inputs, (std::vector<std::string>{"a", "b", "residual"}));
 }
 
-TEST(static_graph_pass_test, QwenMatMulAddFusionPassPreservesMixedPrecisionOperations) {
+TEST(static_graph_pass_test, MatMulAddFusionPassPreservesMixedPrecisionOperations) {
     // Legacy BF16 Qwen recurrent projections can carry FP32 activations.
     // CUDA Gemm requires homogeneous types, so the fusion must skip them.
     // Check every participating tensor so changing an output or residual type
@@ -1562,7 +1711,7 @@ TEST(static_graph_pass_test, QwenMatMulAddFusionPassPreservesMixedPrecisionOpera
             ASSERT_EQ(graph.GetTensor(value.tensor.name)->data_type(), value.tensor.data_type);
         }
         auto pass_manager = std::make_shared<PassManager>();
-        pass_manager->AddPass(std::make_unique<QwenMatMulAddFusionPass>());
+        pass_manager->AddPass(std::make_unique<MatMulAddFusionPass>());
         graph.SetPassManager(pass_manager);
         ASSERT_EQ(graph.ApplyPasses(), 0);
         EXPECT_EQ(graph.NodeSize(), 2U);
@@ -1575,33 +1724,92 @@ TEST(static_graph_pass_test, QwenMatMulAddFusionPassPreservesMixedPrecisionOpera
     }
 }
 
-TEST(static_graph_pass_test, QwenMatMulAddFusionPassSkipsNonQwenModel) {
+TEST(static_graph_pass_test, DefaultPipelineFusesBatchedMatMulAdd) {
     StaticGraph graph;
-    ASSERT_EQ(graph.SetModel(BuildMatMulAddModelDesc(false)), 0);
-    BindMatMulAddInputs(&graph);
+    auto model = BuildQwenMatMulAddModelDesc();
+    model.name = "generic_transformer_fixture";
+    model.graph.name = "main";
+    ASSERT_EQ(graph.SetModel(model), 0);
+    BindQwenMatMulAddInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
 
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenMatMulAddFusionPass>());
-    graph.SetPassManager(pass_manager);
-
     ASSERT_EQ(graph.ApplyPasses(), 0);
-    EXPECT_NE(graph.GetNode("matmul0"), nullptr);
-    const auto* add = graph.GetNode("add0");
-    ASSERT_NE(add, nullptr);
-    EXPECT_EQ(add->op_type, "Add");
+    EXPECT_EQ(graph.NodeSize(), 1U);
+    EXPECT_EQ(graph.GetNode("qwen_matmul0"), nullptr);
+    const auto* fused = graph.GetNode("qwen_add0");
+    ASSERT_NE(fused, nullptr);
+    EXPECT_EQ(fused->op_type, "Gemm");
+}
+
+TEST(static_graph_pass_test, DefaultPipelinePreservesMatMulAddBroadcastRank) {
+    auto model = BuildQwenMatMulAddModelDesc();
+    model.graph.values[0].tensor.dims = {2, 3};
+    model.graph.values[3].tensor.dims = {2, 4};
+    model.graph.values[4].tensor.dims = {1, 2, 4};
+
+    StaticGraph graph;
+    graph.SetKernelDevice(DeviceType::COMMON);
+    ASSERT_EQ(graph.SetModel(model), 0);
+    BindQwenMatMulAddInputs(&graph);
+    graph.GetTensor("a")->Assign<float>({1, 2, 3, 4, 5, 6}, {2, 3});
+    ASSERT_TRUE(graph.BuildStatus().ok());
+    ASSERT_TRUE(graph.ApplyPassesStatus().ok());
+
+    std::shared_ptr<const feather::CompiledGraph> compiled;
+    ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<feather::ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    ASSERT_TRUE(session->Run().ok());
+    std::shared_ptr<Tensor> output;
+    ASSERT_TRUE(session->ReadOutput("output", &output).ok());
+    EXPECT_EQ(output->dims().data(), (std::vector<int64_t>{1, 2, 4}));
+    EXPECT_FLOAT_EQ(output->data<float>()[0], 4.5f);
+}
+
+TEST(static_graph_pass_test, DefaultPipelinePreservesInt8MatMulThenAdd) {
+    for (auto model : {BuildMatMulAddModelDesc(), BuildQwenMatMulAddModelDesc()}) {
+        SCOPED_TRACE(model.name);
+        StaticGraph graph;
+        graph.SetKernelDevice(DeviceType::COMMON);
+        for (auto& value : model.graph.values) {
+            value.tensor.data_type = DataType::INT8;
+            value.tensor.quantization.enabled = true;
+        }
+        ASSERT_EQ(graph.SetModel(model), 0);
+        for (size_t i = 0; i < model.graph.inputs.size(); ++i) {
+            const auto& desc = model.graph.values[i].tensor;
+            size_t bytes = 0;
+            ASSERT_TRUE(feather::CheckedTensorBytes(desc.dims, desc.data_type, &bytes));
+            auto tensor = std::make_shared<Tensor>();
+            tensor->Assign<int8_t>(std::vector<int8_t>(bytes, 1), desc.dims);
+            tensor->set_quantization(desc.quantization);
+            ASSERT_EQ(graph.SetTensor(desc.name, tensor), 0);
+        }
+        ASSERT_TRUE(graph.BuildStatus().ok());
+        ASSERT_TRUE(graph.ApplyPassesStatus().ok());
+
+        std::shared_ptr<const feather::CompiledGraph> compiled;
+        ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+        std::unique_ptr<feather::ExecutionSession> session;
+        ASSERT_TRUE(compiled->CreateSession(&session).ok());
+        const auto run = session->Run();
+        EXPECT_TRUE(run.ok()) << run.message();
+        if (!run.ok()) continue;
+        std::shared_ptr<Tensor> output;
+        ASSERT_TRUE(session->ReadOutput("output", &output).ok());
+        EXPECT_EQ(output->data<int8_t>()[0], 4);
+    }
 }
 
 TEST(static_graph_pass_test, QwenDepthwiseConvFusionPassRewritesStateConvOnX86) {
     StaticGraph graph;
     graph.SetKernelDevice(DeviceType::X86);
-    ASSERT_EQ(graph.SetModel(BuildQwenDepthwiseConvModelDesc()), 0);
+    auto model = BuildQwenDepthwiseConvModelDesc();
+    model.name = "generic_stateful_decoder_fixture";
+    model.graph.name = "main";
+    ASSERT_EQ(graph.SetModel(model), 0);
     BindQwenDepthwiseConvInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
-
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenDepthwiseConvFusionPass>());
-    graph.SetPassManager(pass_manager);
     ASSERT_EQ(graph.ApplyPasses(), 0);
 
     EXPECT_EQ(graph.NodeSize(), 1U);
@@ -1725,13 +1933,12 @@ TEST(static_graph_pass_test, QwenDepthwiseConvFusionPassPreservesObservedPrefix)
 TEST(static_graph_pass_test, QwenGatedDeltaFusionPassRewritesLinearStateAndOutputOnX86) {
     StaticGraph graph;
     graph.SetKernelDevice(DeviceType::X86);
-    ASSERT_EQ(graph.SetModel(BuildQwenGatedDeltaModelDesc()), 0);
+    auto model = BuildQwenGatedDeltaModelDesc();
+    model.name = "generic_recurrent_decoder_fixture";
+    model.graph.name = "main";
+    ASSERT_EQ(graph.SetModel(model), 0);
     BindQwenGatedDeltaInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
-
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenGatedDeltaFusionPass>());
-    graph.SetPassManager(pass_manager);
 
     ASSERT_EQ(graph.ApplyPasses(), 0);
     EXPECT_EQ(graph.NodeSize(), 1U);
@@ -1811,10 +2018,6 @@ TEST(static_graph_pass_test, QwenGatedDeltaFusionPassRequiresForwardSubtractionO
     BindQwenGatedDeltaInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
 
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<QwenGatedDeltaFusionPass>());
-    graph.SetPassManager(pass_manager);
-
     ASSERT_EQ(graph.ApplyPasses(), 0);
     EXPECT_EQ(graph.NodeSize(), 15U);
     EXPECT_EQ(graph.GetNode("next_state_update")->op_type, "Add");
@@ -1836,18 +2039,6 @@ TEST(static_graph_pass_test, QwenGatedDeltaFusionPassSkipsGraphOutputIntermediat
     EXPECT_EQ(graph.NodeSize(), 15U);
     EXPECT_EQ(graph.GetNode("next_state_update")->op_type, "Add");
     EXPECT_EQ(graph.GetNode("core")->op_type, "ReduceSum");
-}
-
-TEST(static_graph_pass_test, DefaultPassManagerIncludesGeneralFusionPasses) {
-    auto pass_manager = feather::CreateDefaultPassManager();
-    ASSERT_NE(pass_manager, nullptr);
-    EXPECT_EQ(pass_manager->PassCount(), 6U);
-}
-
-TEST(static_graph_pass_test, YoloPassManagerAddsDecodeFusionOnTopOfDefaultPasses) {
-    auto pass_manager = feather::CreateYoloPassManager();
-    ASSERT_NE(pass_manager, nullptr);
-    EXPECT_EQ(pass_manager->PassCount(), 9U);
 }
 
 TEST(static_graph_pass_test, ReshapeChainEliminationPassRemovesInnerReshape) {
@@ -1931,13 +2122,12 @@ TEST(static_graph_pass_test, ApplyPassesUsesDefaultPassManagerWhenNotOverridden)
 
 TEST(static_graph_pass_test, YoloDecodeFusionPassRewritesDecodeScalePattern) {
     StaticGraph graph;
-    ASSERT_EQ(graph.SetModel(BuildYoloDecodePatternModelDesc()), 0);
+    auto model = BuildYoloDecodePatternModelDesc();
+    model.name = "generic_object_detector_fixture";
+    model.graph.name = "main";
+    ASSERT_EQ(graph.SetModel(model), 0);
     BindYoloDecodePatternInputs(&graph);
     ASSERT_EQ(graph.Build(), 0);
-
-    auto pass_manager = std::make_shared<PassManager>();
-    pass_manager->AddPass(std::make_unique<YoloDecodeFusionPass>());
-    graph.SetPassManager(pass_manager);
 
     ASSERT_EQ(graph.ApplyPasses(), 0);
     EXPECT_EQ(graph.NodeSize(), 1U);
@@ -1956,6 +2146,49 @@ TEST(static_graph_pass_test, YoloDecodeFusionPassRewritesDecodeScalePattern) {
 }
 
 #ifdef FEATHER_WITH_CUDA
+TEST(static_graph_pass_test, DefaultPipelineKeepsUnfusedCudaResizeConcatOutsideKernelContract) {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        SCOPED_TRACE(scenario);
+        auto model = BuildResizeConcatPatternModelDesc();
+        const auto dtype = scenario == 0 ? DataType::BF16 : DataType::FP32;
+        if (scenario == 0) {
+            for (auto& value : model.graph.values) value.tensor.data_type = dtype;
+        } else if (scenario == 1) {
+            model.graph.nodes[0].attributes["scales"] = std::vector<float>{1, 2, 2, 2};
+            model.graph.values[2].tensor.dims[1] = 128;
+            model.graph.values[3].tensor.dims[1] = 160;
+        } else {
+            model.graph.nodes[1].inputs = {"skip_input", "resize_out"};
+            model.graph.values[1].tensor.layout = feather::DataLayout::NCHW;
+        }
+
+        StaticGraph graph;
+        graph.SetKernelDevice(DeviceType::CUDA);
+        graph.SetFallbackPolicy(feather::KernelFallbackPolicy::kRequireRequested);
+        ASSERT_EQ(graph.SetModel(model), 0);
+        for (size_t i = 0; i < model.graph.inputs.size(); ++i) {
+            const auto& desc = model.graph.values[i].tensor;
+            size_t bytes = 0;
+            ASSERT_TRUE(feather::CheckedTensorBytes(desc.dims, dtype, &bytes));
+            auto tensor = std::make_shared<Tensor>(bytes);
+            tensor->Resize(desc.dims);
+            tensor->set_data_type(dtype);
+            tensor->set_layout(desc.layout);
+            ASSERT_EQ(graph.SetTensor(desc.name, tensor), 0);
+        }
+        ASSERT_TRUE(graph.BuildStatus().ok());
+        const auto optimized = graph.ApplyPassesStatus();
+        EXPECT_TRUE(optimized.ok()) << optimized.message();
+        if (!optimized.ok()) continue;
+
+        std::shared_ptr<const feather::CompiledGraph> compiled;
+        ASSERT_TRUE(feather::CompiledGraph::Compile(graph, &compiled).ok());
+        EXPECT_NE(graph.GetNode("resize0"), nullptr);
+        ASSERT_NE(graph.GetNode("concat0"), nullptr);
+        EXPECT_EQ(graph.GetNode("concat0")->op_type, "Concat");
+    }
+}
+
 TEST(static_graph_pass_test, ResizeConcatFusionPassRewritesResizeConcatPatternOnCuda) {
     StaticGraph graph;
     graph.SetKernelDevice(DeviceType::CUDA);

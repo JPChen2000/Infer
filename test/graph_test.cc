@@ -591,7 +591,9 @@ TEST(runtime_graph_test, CudaOutputAliasKeepsSourceDeviceStorageAlive) {
     feather::kernel::cuda_detail::ExecutionContextScope context_scope(runtime.CudaContext());
     feather::kernel::cuda_detail::ClearTensorCache();
     StaticGraph static_graph;
-    static_graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions options;
+    options.state_outputs_allowing_alias.insert("next_cache_state");
+    static_graph.SetPassManager(feather::CreateDefaultPassManager(std::move(options)));
     static_graph.SetKernelDevice(DeviceType::CUDA);
     ASSERT_EQ(static_graph.SetModel(model), 0);
     ASSERT_EQ(static_graph.SetTensor("cache_state", cache_state), 0);

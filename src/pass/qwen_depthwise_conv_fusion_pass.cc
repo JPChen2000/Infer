@@ -16,7 +16,6 @@
 #include "pass/qwen_depthwise_conv_fusion_pass.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -47,13 +46,6 @@ struct QwenDepthwiseConvPattern {
     float fp8_input_scale{1.0f};
     float fp8_output_scale{1.0f};
 };
-
-bool IsQwenModel(const StaticGraph& graph) {
-    std::string model_name = graph.model().name + " " + graph.model().graph.name;
-    std::transform(model_name.begin(), model_name.end(), model_name.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return model_name.find("qwen") != std::string::npos;
-}
 
 const model::NodeDesc* ModelNode(const StaticGraph& graph, const std::string& node_name) {
     for (const auto& node : graph.model().graph.nodes) {
@@ -304,8 +296,7 @@ int32_t QwenDepthwiseConvFusionPass::Run(StaticGraph* graph) {
     if (graph == nullptr) {
         return -1;
     }
-    if ((graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) ||
-        !IsQwenModel(*graph)) {
+    if (graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) {
         return 0;
     }
 

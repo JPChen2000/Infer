@@ -44,7 +44,7 @@ int32_t DeadNodeEliminationPass::Run(StaticGraph* graph) {
         changed = false;
         std::vector<std::string> removable_nodes;
         for (const auto& node : graph->nodes()) {
-            if (node.removed) {
+            if (node.removed || !node.semantics.mutable_inputs.empty()) {
                 continue;
             }
 

@@ -27,7 +27,7 @@
 
 当前阶段不再适合把所有职责都塞进一个运行时类里。项目现在已经明确采用两阶段图架构：
 
-`ModelDesc -> StaticGraph(Op DAG) -> GraphLowering -> RuntimeGraph(Kernel DAG)`
+`ModelDesc -> StaticGraph(Op DAG) -> CompiledGraph -> ExecutionSession(RuntimeGraph)`
 
 这也是后续做图优化、算子融合、多后端扩展时最稳的主线。
 
@@ -53,7 +53,7 @@
 - `test/`: 单元测试
 - `docs/`: 架构与路线文档
 - `cmake/`: CMake 辅助脚本
-- `main.cc`: 简单示例入口
+- `demo/`: 模型示例入口
 - `CMakeLists.txt`: 构建入口
 - `conanfile.py`: 依赖管理配置
 
@@ -101,7 +101,7 @@
 当前 `infer` 静态库已经纳入主构建链路的核心模块包括：
 
 - `Tensor / DDim / BufferPool`
-- `StaticGraph / GraphLowering / RuntimeGraph`
+- `StaticGraph / CompiledGraph / ExecutionSession / RuntimeGraph`
 - `OperatorRegistry`
 - `FC / Gemm / Conv2D / ReLU / Sigmoid / Reshape`
 - `Common` kernel 基线实现
@@ -225,31 +225,9 @@
 
 这里的 `Op` 不再是花瓶，也不是最终执行图本身，而是静态图优化和 lowering 之前的语义节点。
 
-### 5.4 GraphLowering：静态图到运行时图
+### 5.4 编译计划与执行会话
 
-文件：
-
-- `include/core/graph_lowering.h`
-- `src/core/graph_lowering.cc`
-
-`GraphLowering` 负责把 `StaticGraph` 下沉为 `RuntimeGraph`。
-
-当前实现是最小版本：
-
-- 复制 tensor map
-- 遍历静态图中的 `Op`
-- 把绑定好的 kernel 从 `Op` 移交到 runtime node
-- 记录每个 runtime node 里 kernel 的实际绑定 backend，而不是简单继承整张图请求的 backend
-- 生成按执行顺序排列的 runtime node
-
-后续如果要做：
-
-- 融合后 kernel 生成
-- backend-specific lowering
-- memory planning
-- execution scheduling
-
-都应该继续放在这一层扩展，而不是回退到 `RuntimeGraph` 里硬写。
+构图和优化完成后，CompiledGraph 保存固定形状的描述、运行节点顺序、Kernel 工厂和内存计划。ExecutionSession 从计划创建独立的 Kernel、Tensor 和后端上下文，并通过 BindInput、Run、ReadOutput 执行。低层调用仍可用 GraphLowering 绑定已有 Tensor。编译和会话契约见 [执行架构](execution_architecture.md)。
 
 ### 5.5 RuntimeGraph：执行期 Kernel DAG
 
@@ -354,7 +332,7 @@
 - `Sigmoid`
 - `Reshape`
 
-也就是说，`OperatorRegistry -> StaticGraph -> GraphLowering -> RuntimeGraph` 这条链路已经不是单算子验证，而是开始具备了常见图算子的可复用性。
+也就是说，`OperatorRegistry -> StaticGraph -> CompiledGraph -> ExecutionSession` 这条链路已经不是单算子验证，而是开始具备了常见图算子的可复用性。
 
 ### 7.2 Conv2D
 
@@ -461,7 +439,7 @@
 2. 一个简单可扩展的内存池
 3. `KernelDispatcher`
 4. 统一 `Op` 抽象
-5. `StaticGraph -> GraphLowering -> RuntimeGraph` 主链路
+5. `StaticGraph -> CompiledGraph -> ExecutionSession` 主链路
 6. `Common / X86 / CUDA` 的 `FP16 / FP32` 常用算子注册链路
 7. `SiLU` 与 `YoloDecode` 静态图融合
 8. YOLOv5 `.fth` 模型加载、图片推理、绘框输出和 benchmark demo
@@ -494,7 +472,7 @@
 
 ### 11.4 图优化
 
-- 已有死节点删除与两个融合 pass，但还没有常量折叠、通用模式融合、内存规划
+- 已有统一的图优化流水线，覆盖死节点、Identity、Reshape 清理和常见子图融合。串行 CPU 会话已使用激活内存计划，CUDA 和图并行会话使用独立分配。通用常量折叠和更广泛的子图融合仍有扩展空间。
 
 ### 11.5 多后端支持
 

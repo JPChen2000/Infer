@@ -16,7 +16,6 @@
 #include "pass/qwen_rms_norm_fusion_pass.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -40,13 +39,6 @@ struct RmsNormPattern {
     float weight_offset{0.0f};
     std::vector<std::string> removable;
 };
-
-bool IsQwenModel(const StaticGraph& graph) {
-    std::string model_name = graph.model().name + " " + graph.model().graph.name;
-    std::transform(model_name.begin(), model_name.end(), model_name.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return model_name.find("qwen") != std::string::npos;
-}
 
 bool IsGraphOutput(const StaticGraph& graph, const std::string& value_name) {
     return graph.IsGraphOutputValue(value_name);
@@ -389,8 +381,7 @@ int32_t QwenRmsNormFusionPass::Run(StaticGraph* graph) {
     if (graph == nullptr) {
         return -1;
     }
-    if ((graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) ||
-        !IsQwenModel(*graph)) {
+    if (graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) {
         return 0;
     }
 

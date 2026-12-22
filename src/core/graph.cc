@@ -348,11 +348,6 @@ ValueId RuntimeGraph::GetOrCreateValueId(const std::string& name) {
     return id;
 }
 
-ValueId RuntimeGraph::GetValueId(const std::string& name) const {
-    auto it = value_id_by_name_.find(name);
-    return it == value_id_by_name_.end() ? kInvalidValueId : it->second;
-}
-
 int32_t RuntimeGraph::Finalize() {
     return FinalizeStatus().ok() ? 0 : -1;
 }

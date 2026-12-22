@@ -16,7 +16,6 @@
 #include "pass/qwen_gated_delta_fusion_pass.h"
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,13 +109,6 @@ bool HasUsers(const StaticGraph& graph, const std::string& value_name,
     std::sort(users.begin(), users.end());
     std::sort(expected_users.begin(), expected_users.end());
     return users == expected_users;
-}
-
-bool IsQwenModel(const StaticGraph& graph) {
-    std::string model_name = graph.model().name + " " + graph.model().graph.name;
-    std::transform(model_name.begin(), model_name.end(), model_name.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return model_name.find("qwen") != std::string::npos;
 }
 
 bool IsGraphOutput(const StaticGraph& graph, const std::string& value_name) {
@@ -407,8 +399,7 @@ int32_t QwenGatedDeltaFusionPass::Run(StaticGraph* graph) {
     if (graph == nullptr) {
         return -1;
     }
-    if ((graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) ||
-        !IsQwenModel(*graph)) {
+    if (graph->KernelDevice() != DeviceType::X86 && graph->KernelDevice() != DeviceType::CUDA) {
         return 0;
     }
 

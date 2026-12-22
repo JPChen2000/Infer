@@ -536,7 +536,7 @@ int32_t Yolov5Runner::Load(const std::string& model_path, Yolov5Backend backend,
         last_error_ = "failed to set YOLO graph model";
         return -1;
     }
-    static_graph_.SetPassManager(CreateYoloPassManager());
+    static_graph_.SetPassManager(CreateDefaultPassManager());
     for (const auto& value : model.graph.values) {
         if (!value.constant) {
             continue;

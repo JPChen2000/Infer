@@ -16,14 +16,21 @@
 #ifndef FEATHER_PASS_QWEN_GEMM_ARGMAX_FUSION_PASS_H
 #define FEATHER_PASS_QWEN_GEMM_ARGMAX_FUSION_PASS_H
 
+#include <string>
+#include <unordered_set>
+
 #include "pass/graph_pass.h"
 
 namespace feather {
 
 class QwenGemmArgmaxFusionPass : public GraphPass {
    public:
+    explicit QwenGemmArgmaxFusionPass(std::unordered_set<std::string> terminal_argmax_outputs = {});
     const std::string& name() const override;
     int32_t Run(StaticGraph* graph) override;
+
+   private:
+    std::unordered_set<std::string> terminal_argmax_outputs_;
 };
 
 }  // namespace feather

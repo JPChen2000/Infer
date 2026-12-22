@@ -171,7 +171,6 @@ set(SRC "src/core/memory.cc"
     "src/pass/matmul_add_fusion_pass.cc"
     "src/pass/qwen_gated_delta_fusion_pass.cc"
     "src/pass/qwen_depthwise_conv_fusion_pass.cc"
-    "src/pass/qwen_matmul_add_fusion_pass.cc"
     "src/pass/qwen_gemm_argmax_fusion_pass.cc"
     "src/pass/qwen_rms_norm_fusion_pass.cc"
     "src/pass/qwen_cuda_fusion_pass.cc"
@@ -529,7 +528,6 @@ add_executable(execution_plan_benchmark tools/execution_plan_benchmark.cc)
 target_link_libraries(execution_plan_benchmark PRIVATE infer)
 add_executable(yolov5_benchmark_demo demo/yolov5_benchmark_demo.cc)
 add_executable(resnet_demo demo/resnet_infer_demo.cc)
-add_executable(resent_demo demo/resent_infer_demo.cc)
 add_executable(repvgg_demo demo/repvgg_infer_demo.cc)
 add_executable(vit_demo demo/vit_infer_demo.cc)
 add_executable(qwen_demo demo/qwen_infer_demo.cc src/demo/qwen_demo.cc)
@@ -636,9 +634,6 @@ target_link_libraries(yolo_demo infer)
 target_include_directories(resnet_demo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(resnet_demo infer)
-target_include_directories(resent_demo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(resent_demo infer)
 target_include_directories(repvgg_demo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(repvgg_demo infer)
@@ -676,16 +671,6 @@ endif()
 message("${CMAKE_CURRENT_SOURCE_DIR}")
 
 if (BUILD_UNITTEST)
-    # MACRO(UNITTEST TESTNAME EXTRA_LIBS)
-    #     message("name ${TESTNAME}")
-    #     add_executable(${TESTNAME} ${TESTNAME}.cc ${CMAKE_CURRENT_SOURCE_DIR}/unittest_main.cc)
-    #     message("test >>>> " ${CMAKE_CURRENT_SOURCE_DIR})
-    #     target_include_directories(${TESTNAME}
-    #         PRIVATE
-    #         ${CMAKE_CURRENT_SOURCE_DIR}/../include
-    #         ${CMAKE_CURRENT_SOURCE_DIR/include})
-    #     target_link_libraries(${TESTNAME} ${EXTRA_LIBS} CONAN_PKG::gtest)
-    # ENDMACRO(UNITTEST)
     file(GLOB TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/*.cc)
     if (NOT FEATHER_ENABLE_X86)
         list(FILTER TESTS EXCLUDE REGEX "/x86_[^/]*\\.cc$")

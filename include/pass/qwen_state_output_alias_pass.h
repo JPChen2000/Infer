@@ -22,8 +22,12 @@ namespace feather {
 
 class QwenStateOutputAliasPass : public GraphPass {
    public:
+    explicit QwenStateOutputAliasPass(std::unordered_set<std::string> state_outputs_allowing_alias = {});
     const std::string& name() const override;
     int32_t Run(StaticGraph* graph) override;
+
+   private:
+    std::unordered_set<std::string> state_outputs_allowing_alias_;
 };
 
 }  // namespace feather

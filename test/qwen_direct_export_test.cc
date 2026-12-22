@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "core/graph_lowering.h"
 #include "core/static_graph.h"
@@ -64,7 +65,9 @@ TEST(qwen_direct_export_test, LoadsDirectSafetensorsExportAndBuildsAtomicGraph) 
     EXPECT_EQ(model.graph.nodes.size(), 2613U);
 
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     graph.SetKernelDevice(feather::DeviceType::COMMON);
     ASSERT_EQ(graph.SetModel(model), 0);
     for (const auto& value : model.graph.values) {
@@ -96,7 +99,9 @@ TEST(qwen_direct_export_test, LowersEveryQwenDecodeNodeToCuda) {
     feather::model::ModelLoader loader;
     ASSERT_TRUE(loader.Load(path.string()));
     feather::StaticGraph graph;
-    graph.SetPassManager(feather::CreateQwenPassManager());
+    feather::PassManagerOptions pass_options;
+    pass_options.terminal_argmax_outputs.insert("logits");
+    graph.SetPassManager(feather::CreateDefaultPassManager(std::move(pass_options)));
     graph.SetKernelDevice(feather::DeviceType::CUDA);
     ASSERT_EQ(graph.SetModel(loader.model()), 0);
     for (const auto& value : loader.model().graph.values) {

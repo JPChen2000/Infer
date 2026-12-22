@@ -17,7 +17,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -27,11 +26,11 @@
 #include <utility>
 #include <vector>
 
-#include "core/graph_lowering.h"
-#include "core/static_graph.h"
 #include "demo/image_io.h"
 #include "model/model_io.h"
+#include "tools/int8_model_session.h"
 #include "util/bf16.h"
+#include "util/fp16.h"
 
 namespace {
 
@@ -57,38 +56,14 @@ bool ValueAfter(int argc, char** argv, int* index, std::string* value) {
     return true;
 }
 
-float DecodeFloat16(uint16_t bits) {
-    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
-    const uint32_t exponent = (bits >> 10) & 0x1fu;
-    const uint32_t fraction = bits & 0x03ffu;
-    uint32_t result = sign;
-    if (exponent == 0) {
-        if (fraction != 0) {
-            const float value = std::ldexp(static_cast<float>(fraction), -24);
-            return sign == 0 ? value : -value;
-        }
-    } else if (exponent == 0x1fu) {
-        result |= 0x7f800000u | (fraction << 13);
-    } else {
-        result |= ((exponent + 112u) << 23) | (fraction << 13);
-    }
-    float value = 0.0f;
-    std::memcpy(&value, &result, sizeof(value));
-    return value;
-}
-
 float ReadFloat(const feather::Tensor& tensor, size_t index) {
     switch (tensor.data_type()) {
         case feather::DataType::FP32:
             return tensor.data<float>()[index];
         case feather::DataType::FP16:
-            return DecodeFloat16(tensor.data<uint16_t>()[index]);
-        case feather::DataType::BF16: {
-            const uint32_t bits = static_cast<uint32_t>(tensor.data<feather::BFloat16>()[index].bits) << 16;
-            float value = 0.0f;
-            std::memcpy(&value, &bits, sizeof(value));
-            return value;
-        }
+            return feather::HalfToFloat(tensor.data<uint16_t>()[index]);
+        case feather::DataType::BF16:
+            return feather::BFloat16ToFloat(tensor.data<feather::BFloat16>()[index].bits);
         default:
             return std::numeric_limits<float>::quiet_NaN();
     }
@@ -120,13 +95,6 @@ void Observe(const feather::Tensor& tensor, Range* range) {
             if (slot < Range::kReservoirCapacity) range->samples[static_cast<size_t>(slot)] = value;
         }
     }
-}
-
-const feather::model::ValueDesc* FindValue(const feather::model::ModelDesc& model, const std::string& name) {
-    for (const auto& value : model.graph.values) {
-        if (value.tensor.name == name) return &value;
-    }
-    return nullptr;
 }
 
 bool ComputeAffineParams(float minimum, float maximum, bool asymmetric, float* scale, int32_t* zero_point) {
@@ -328,7 +296,7 @@ int main(int argc, char** argv) {
         return 4;
     }
     const std::string input_name = model.graph.inputs.front();
-    const auto* input_value = FindValue(model, input_name);
+    const auto* input_value = feather::tools::FindValue(model, input_name);
     if (input_value == nullptr ||
         (input_value->tensor.data_type != feather::DataType::FP32 &&
          input_value->tensor.data_type != feather::DataType::FP16)) {
@@ -346,35 +314,10 @@ int main(int argc, char** argv) {
         return 4;
     }
 
-    feather::StaticGraph static_graph;
-    static_graph.SetKernelDevice(feather::DeviceType::COMMON);
-    if (static_graph.SetModel(model) != 0) return 5;
-    static_graph.SetPassManager(nullptr);
-    for (const auto& value : model.graph.values) {
-        if (!value.constant) continue;
-        auto tensor = loader.CreateWeightTensor(value.tensor.name);
-        if (tensor == nullptr || static_graph.SetTensor(value.tensor.name, std::move(tensor)) != 0) {
-            std::cerr << "failed to bind constant: " << value.tensor.name << '\n';
-            return 5;
-        }
-    }
-    auto input_tensor = std::make_shared<feather::Tensor>(input_value->tensor.dims);
-    input_tensor->set_layout(input_value->tensor.layout);
-    input_tensor->set_data_type(input_value->tensor.data_type);
-    if (input_value->tensor.data_type == feather::DataType::FP16) {
-        (void)input_tensor->mutable_data<uint16_t>();
-    } else {
-        (void)input_tensor->mutable_data<float>();
-    }
-    if (static_graph.SetTensor(input_name, input_tensor) != 0 || static_graph.Build() != 0) {
-        std::cerr << "failed to build calibration graph\n";
-        return 5;
-    }
-    feather::RuntimeGraph runtime_graph;
-    runtime_graph.SetThreadMode(feather::RuntimeThreadMode::kSerialGraph);
-    feather::GraphLowering lowering;
-    if (lowering.Lower(static_graph, &runtime_graph) != 0) {
-        std::cerr << "failed to lower calibration graph\n";
+    feather::tools::Int8ModelSession model_session;
+    const auto prepared = model_session.Open(loader, input_value->tensor, feather::DeviceType::COMMON);
+    if (!prepared.ok()) {
+        std::cerr << "failed to prepare calibration graph: " << prepared.message() << '\n';
         return 5;
     }
 
@@ -385,18 +328,13 @@ int main(int argc, char** argv) {
             std::cerr << "failed to load image: " << image_path << '\n';
             return 6;
         }
-        feather::demo::LetterboxInfo letterbox;
-        if (feather::demo::PreprocessImageToTensor(image, static_cast<int>(input_shape.h),
-                                                   input_value->tensor.data_type, input_tensor.get(), &letterbox) != 0) {
-            std::cerr << "failed to preprocess image: " << image_path << '\n';
-            return 6;
-        }
-        if (runtime_graph.Run() != 0) {
-            std::cerr << "calibration graph execution failed for image: " << image_path << '\n';
-            return 7;
+        const auto status = model_session.Run(image, static_cast<int>(input_shape.h));
+        if (!status.ok()) {
+            std::cerr << "calibration failed for image: " << image_path << ": " << status.message() << '\n';
+            return status.code() == feather::StatusCode::kInvalidArgument ? 6 : 7;
         }
         for (const auto& value : model.graph.values) {
-            auto tensor = runtime_graph.GetTensor(value.tensor.name);
+            const auto tensor = model_session.ObservedTensor(value);
             if (tensor != nullptr) Observe(*tensor, &ranges[value.tensor.name]);
         }
     }
