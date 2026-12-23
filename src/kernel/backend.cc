@@ -120,6 +120,15 @@ class CudaBackendContext final : public BackendContext {
         auto scope = Enter();
         return Result(kernel::cuda_detail::SynchronizeInferenceStream(), "CUDA synchronization failed");
     }
+    Status Upload(Tensor& tensor) override {
+        size_t bytes = 0;
+        if (!tensor.IsInitialized() || !CheckedTensorBytes(tensor.dims().data(), tensor.data_type(), &bytes))
+            return Status::Error(StatusCode::kInvalidArgument, "invalid CUDA upload tensor");
+        auto scope = EnterExecution();
+        void* device = nullptr;
+        return Result(kernel::cuda_detail::AcquireTensorDevice(&tensor, bytes, tensor.raw_data(), &device),
+                      "CUDA upload failed");
+    }
     void SetWorkspaceLimit(size_t bytes) override {
         auto scope = Enter(); kernel::cuda_detail::SetWorkspaceLimit(bytes);
     }

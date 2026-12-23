@@ -99,7 +99,7 @@ bool Fail(const char* message, std::string* error) {
 }
 }  // namespace
 
-bool DecodeYoloDetectionsCuda(Tensor& output, const YoloMetadata& metadata,
+bool DecodeYoloDetectionsCuda(const Tensor& output, const YoloMetadata& metadata,
                               const LetterboxInfo& letterbox, int image_width, int image_height,
                               float confidence, float iou, size_t maximum,
                               std::vector<Detection>* detections, std::string* error) {

@@ -30,7 +30,7 @@ bool DecodeYoloDetections(const Tensor& output, const YoloMetadata& metadata,
                           float conf_thresh, float iou_thresh, size_t max_detections,
                           std::vector<Detection>* detections, std::string* error);
 #ifdef FEATHER_WITH_CUDA
-bool DecodeYoloDetectionsCuda(Tensor& output, const YoloMetadata& metadata,
+bool DecodeYoloDetectionsCuda(const Tensor& output, const YoloMetadata& metadata,
                               const LetterboxInfo& letterbox, int image_width, int image_height,
                               float conf_thresh, float iou_thresh, size_t max_detections,
                               std::vector<Detection>* detections, std::string* error);

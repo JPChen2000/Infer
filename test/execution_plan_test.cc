@@ -80,22 +80,113 @@ TEST(execution_plan_test, OmittingTerminalOutputPreservesOtherOutputsAndNextFull
         auto& runtime = session->runtime();
         runtime.SetProfilingEnabled(true);
         std::fill_n(runtime.GetTensor("out")->mutable_data<float>(), 128, -99.0f);
-        ASSERT_TRUE(runtime.RunStatus("out").ok());
+        ASSERT_TRUE(session->Run("out").ok());
         EXPECT_FLOAT_EQ(runtime.GetTensor("a3")->data<float>()[0], 5.0f);
         if (!session->ReusesMemory())
             EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], -99.0f);
         ASSERT_EQ(runtime.ProfileSummaries().size(), 4u);
-        ASSERT_TRUE(runtime.RunStatus().ok());
+        ASSERT_TRUE(session->Run().ok());
         EXPECT_FLOAT_EQ(runtime.GetTensor("out")->data<float>()[0], 7.0f);
         ASSERT_EQ(runtime.ProfileSummaries().size(), 5u);
         EXPECT_EQ(runtime.ProfileSummaries().back().node_name, "n4");
         EXPECT_EQ(runtime.ProfileSummaries().back().call_count, 1);
         // A graph output may still feed a consumer. Skipping it would leave
         // the consumer reading stale values; reject before changing any state.
-        EXPECT_FALSE(runtime.RunStatus("a3").ok());
-        EXPECT_FALSE(runtime.RunStatus("x").ok());
-        EXPECT_FALSE(runtime.RunStatus("missing").ok());
+        EXPECT_FALSE(session->Run("a3").ok());
+        EXPECT_FALSE(session->Run("x").ok());
+        EXPECT_FALSE(session->Run("missing").ok());
     }
+}
+
+TEST(execution_plan_test, WritesInputInPlaceAndConsumesOutputWithoutImplicitHostRead) {
+    struct TrackingBackend final : BackendContext {
+        const Tensor* written{nullptr};
+        int reads{0};
+        void HostWritten(Tensor& tensor) override { written = &tensor; }
+        Status ReadHost(Tensor&) override { ++reads; return Status::Ok(); }
+    };
+    StaticGraph graph;
+    Build(graph);
+    std::shared_ptr<const CompiledGraph> compiled;
+    ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+    TrackingBackend* backend = nullptr;
+    SessionOptions options;
+    options.backend_factory = [&] {
+        auto result = std::make_unique<TrackingBackend>();
+        backend = result.get();
+        return result;
+    };
+    std::unique_ptr<ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session, options).ok());
+    const auto input = session->runtime().GetTensor("x");
+    const auto* address = input->raw_data();
+    const auto fill = [&](Tensor& tensor) {
+        EXPECT_EQ(&tensor, input.get());
+        std::fill_n(tensor.mutable_data<float>(), 128, 9.0f);
+        return Status::Ok();
+    };
+    ASSERT_TRUE(session->WriteInput("x", fill).ok());
+    EXPECT_EQ(input->raw_data(), address);
+    EXPECT_EQ(backend->written, input.get());
+    EXPECT_FALSE(session->WriteInput("out", fill).ok());
+    backend->reads = 0;
+    ASSERT_TRUE(session->Run().ok());
+    const int reads_after_run = backend->reads;
+    ASSERT_TRUE(session->UseDeviceOutput("out", [&](const Tensor& output) {
+        EXPECT_EQ(&output, session->runtime().GetTensor("out").get());
+        EXPECT_EQ(backend->reads, reads_after_run);
+        return Status::Ok();
+    }).ok());
+    std::shared_ptr<Tensor> output;
+    ASSERT_TRUE(session->ReadOutput("out", &output).ok());
+    EXPECT_GT(backend->reads, reads_after_run);
+    EXPECT_FLOAT_EQ(output->data<float>()[0], 15.0f);
+}
+
+TEST(execution_plan_test, CaptureUsesSessionExecutionScopeAndIncludesStateCommit) {
+    struct CaptureBackend final : BackendContext {
+        struct Recording final : ExecutionCapture {
+            Status Launch() override { return Status::Ok(); }
+        };
+        struct ExecutionScope final : Scope {
+            explicit ExecutionScope(bool& flag) : flag(flag) { flag = true; }
+            ~ExecutionScope() override { flag = false; }
+            bool& flag;
+        };
+        bool executing{false};
+        bool recording{false};
+        std::unique_ptr<Scope> EnterExecution() override { return std::make_unique<ExecutionScope>(executing); }
+        Status Capture(const std::function<Status()>& run, std::unique_ptr<ExecutionCapture>* result) override {
+            recording = true;
+            const auto status = run();
+            recording = false;
+            if (status.ok()) *result = std::make_unique<Recording>();
+            return status;
+        }
+    };
+    StaticGraph graph;
+    Build(graph);
+    std::shared_ptr<const CompiledGraph> compiled;
+    ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+    CaptureBackend* backend = nullptr;
+    SessionOptions options;
+    options.backend_factory = [&] {
+        auto result = std::make_unique<CaptureBackend>();
+        backend = result.get();
+        return result;
+    };
+    std::unique_ptr<ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session, options).ok());
+    std::unique_ptr<ExecutionCapture> capture;
+    ASSERT_TRUE(session->CaptureDeviceExecution(&capture, [&] {
+        EXPECT_TRUE(backend->executing);
+        EXPECT_TRUE(backend->recording);
+        EXPECT_FLOAT_EQ(session->runtime().GetTensor("out")->data<float>()[0], 7.0f);
+        return Status::Ok();
+    }).ok());
+    ASSERT_NE(capture, nullptr);
+    EXPECT_FALSE(backend->executing);
+    EXPECT_TRUE(capture->Launch().ok());
 }
 
 TEST(execution_plan_test, SharedInputIsReleasedOnlyAfterItsLastUseOnEveryExecution) {
@@ -796,6 +887,30 @@ TEST(execution_plan_test, PassPipelineChecksPrerequisitesAndValidatesResultingDa
 }
 
 #ifdef FEATHER_WITH_CUDA
+TEST(execution_plan_test, UploadInputPreservesDeviceAuthoritativeState) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+        (void)cudaGetLastError(); GTEST_SKIP() << "CUDA device unavailable";
+    }
+    StaticGraph graph;
+    Build(graph);
+    std::shared_ptr<const CompiledGraph> compiled;
+    ASSERT_TRUE(CompiledGraph::Compile(graph, &compiled).ok());
+    std::unique_ptr<ExecutionSession> session;
+    ASSERT_TRUE(compiled->CreateSession(&session).ok());
+    auto input = session->runtime().GetTensor("x");
+    const auto scope = session->runtime().Backend().Enter();
+    void* device = nullptr;
+    ASSERT_EQ(kernel::cuda_detail::AcquireOutputTensorDevice(input.get(), input->memory_size(), &device), 0);
+    const std::vector<float> device_values(128, 17.0f);
+    ASSERT_EQ(cudaMemcpyAsync(device, device_values.data(), input->memory_size(), cudaMemcpyHostToDevice,
+                              kernel::cuda_detail::InferenceStream()), cudaSuccess);
+    ASSERT_TRUE(session->UploadInput("x").ok());
+    ASSERT_TRUE(session->Synchronize().ok());
+    ASSERT_TRUE(session->runtime().Backend().ReadHost(*input).ok());
+    EXPECT_FLOAT_EQ(input->data<float>()[0], 17.0f);
+}
+
 TEST(execution_plan_test, CudaSessionDownloadsOnlyExplicitHostReads) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {

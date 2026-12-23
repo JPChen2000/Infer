@@ -26,7 +26,7 @@ class QwenExecutionPlan {
     int32_t PrepareExecutableGraph(const ExecutionSession* weight_source = nullptr);
     int32_t SetRuntimeInputs(const int64_t* token_ids, int64_t count);
     int32_t UpdateStates();
-    int64_t SelectGreedyToken() const;
+    static int64_t SelectGreedyToken(const Tensor& logits);
     bool HasSequenceCapacity() const;
 #ifdef FEATHER_WITH_CUDA
     struct CudaGraphSlot {
@@ -43,7 +43,7 @@ class QwenExecutionPlan {
     };
     int32_t CaptureCudaGraph(int slot);
     int32_t LaunchCudaGraph(int slot);
-    int32_t SyncCudaGraphLogits(int slot);
+    Status ReadCapturedLogits(int slot, std::shared_ptr<Tensor>* output);
     void ResetCudaGraphs();
 #endif
 #ifdef FEATHER_WITH_CUDA

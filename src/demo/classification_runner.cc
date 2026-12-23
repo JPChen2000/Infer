@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include "demo/classification_runner.h"
+#include "demo/internal/vision_session.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,60 +75,6 @@ const char* DeviceBackendName(DeviceType device) {
             return "host";
     }
 }
-
-size_t TensorTransferBytes(const Tensor& tensor) {
-    const auto dtype_bytes = DataTypeBytes(tensor.data_type());
-    if (dtype_bytes == 0) {
-        return tensor.memory_size();
-    }
-    return static_cast<size_t>(std::max<int64_t>(0, tensor.numel())) * dtype_bytes;
-}
-
-#ifdef FEATHER_WITH_CUDA
-int PrimeTensorDevice(Tensor* tensor) {
-    if (tensor == nullptr || !tensor->IsInitialized()) {
-        return 0;
-    }
-    void* device_ptr = nullptr;
-    return kernel::cuda_detail::AcquireTensorDevice(tensor, TensorTransferBytes(*tensor), tensor->raw_data(), &device_ptr);
-}
-
-int PrimeConstantTensorDevices(const model::ModelDesc& model, RuntimeGraph* runtime_graph) {
-    if (runtime_graph == nullptr) {
-        return -1;
-    }
-    for (const auto& value : model.graph.values) {
-        if (!value.constant) {
-            continue;
-        }
-        auto tensor = runtime_graph->GetTensor(value.tensor.name);
-        if (tensor == nullptr || PrimeTensorDevice(tensor.get()) != 0) {
-            return -1;
-        }
-    }
-    return kernel::cuda_detail::SynchronizeInferenceStream();
-}
-
-int WarmupRuntimeGraph(RuntimeGraph* runtime_graph, const std::string& output_name) {
-    if (runtime_graph == nullptr) {
-        return -1;
-    }
-    {
-        kernel::cuda_detail::DeferredHostSyncScope deferred_host_sync;
-        if (runtime_graph->Run() != 0) {
-            return -1;
-        }
-    }
-    if (kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-        return -1;
-    }
-    auto output_tensor = runtime_graph->GetTensor(output_name);
-    if (output_tensor != nullptr) {
-        kernel::cuda_detail::ReleaseTensorDevice(output_tensor.get());
-    }
-    return 0;
-}
-#endif
 
 void WriteTensorValue(Tensor* tensor, int64_t index, float value) {
     if (tensor->data_type() == DataType::FP16) {
@@ -373,16 +320,15 @@ int32_t ClassificationRunner::Load(const std::string& model_path, Classification
     const auto prepare_begin = std::chrono::steady_clock::now();
     if (PrepareExecutableGraph() != 0) {
         last_error_ = "failed to build classification graph for backend " +
-                      std::string(DeviceBackendName(backend_device_));
+                      std::string(DeviceBackendName(backend_device_)) + ": " + last_error_;
         return -1;
     }
     const auto prepare_end = std::chrono::steady_clock::now();
 #ifdef FEATHER_WITH_CUDA
     if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::ExecutionContextScope session_scope(Runtime().CudaContext());
-        if (PrimeConstantTensorDevices(model, &Runtime()) != 0 ||
-            WarmupRuntimeGraph(&Runtime(), output_name_) != 0) {
-            last_error_ = "CUDA graph warmup failed: " + kernel::cuda_detail::CudaLastErrorMessage();
+        const auto warmup = internal::WarmupVisionSession(*session_, model.graph, output_name_);
+        if (!warmup.ok()) {
+            last_error_ = warmup.WithContext("classification CUDA warmup").message();
             return -1;
         }
     }
@@ -404,9 +350,10 @@ int32_t ClassificationRunner::Load(const std::string& model_path, Classification
 }
 
 int32_t ClassificationRunner::PrepareExecutableGraph() {
-    if (static_graph_.Build() != 0 || static_graph_.ApplyPasses() != 0) return -1;
     std::shared_ptr<const CompiledGraph> compiled;
-    auto status = CompiledGraph::Compile(static_graph_, &compiled);
+    auto status = static_graph_.BuildStatus();
+    if (status.ok()) status = static_graph_.ApplyPassesStatus();
+    if (status.ok()) status = CompiledGraph::Compile(static_graph_, &compiled);
     if (!status.ok()) { last_error_ = status.message(); return -1; }
     std::unique_ptr<ExecutionSession> session;
     SessionOptions options;
@@ -420,11 +367,8 @@ int32_t ClassificationRunner::PrepareExecutableGraph() {
 
 int32_t ClassificationRunner::Run(const std::string& image_path, const ImageNetPreprocessConfig& config, int top_k,
                                    std::vector<ClassificationResult>* results) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     last_error_.clear();
-    if (results == nullptr || input_name_.empty() || output_name_.empty()) {
+    if (results == nullptr || !session_) {
         last_error_ = "classification runner is not loaded or results is null";
         return -1;
     }
@@ -445,11 +389,8 @@ int32_t ClassificationRunner::Run(const std::string& image_path, const ImageNetP
 
 int32_t ClassificationRunner::RunPreparedImage(const ImageData& image, const ImageNetPreprocessConfig& config, int top_k,
                                                 std::vector<ClassificationResult>* results) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     last_error_.clear();
-    if (results == nullptr || input_name_.empty() || output_name_.empty()) {
+    if (results == nullptr || !session_) {
         last_error_ = "classification runner is not loaded or results is null";
         return -1;
     }
@@ -459,83 +400,55 @@ int32_t ClassificationRunner::RunPreparedImage(const ImageData& image, const Ima
 int32_t ClassificationRunner::RunOnImage(const std::string& image_path, const ImageData& image,
                                           const ImageNetPreprocessConfig& config, int top_k,
                                           std::vector<ClassificationResult>* results, bool record_summary) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     if (results == nullptr || top_k <= 0 || config.input_size != input_size_ ||
         config.resize_shorter_side < config.input_size) {
         last_error_ = "invalid classification input or preprocessing configuration";
         return -1;
     }
-    auto input_tensor = Runtime().GetTensor(input_name_);
-    if (input_tensor == nullptr) {
-        last_error_ = "classification input tensor is missing from runtime graph";
-        return -1;
-    }
     const auto begin = std::chrono::steady_clock::now();
-    const auto preprocess_begin = std::chrono::steady_clock::now();
-    if (PreprocessImageNetToTensor(image, config.input_size, config.resize_shorter_side, config, input_dtype_,
-                                   input_tensor.get()) != 0) {
-        last_error_ = "failed to preprocess image into classification input tensor";
+    const auto preprocess_begin = begin;
+    const auto input_status = session_->WriteInput(input_name_, [&](Tensor& input) {
+        return PreprocessImageNetToTensor(image, config.input_size, config.resize_shorter_side, config,
+                                         input_dtype_, &input) == 0 ? Status::Ok()
+            : Status::Error(StatusCode::kInvalidArgument, "failed to preprocess classification image");
+    });
+    if (!input_status.ok()) {
+        last_error_ = input_status.message();
         return -1;
     }
     const auto preprocess_end = std::chrono::steady_clock::now();
 
     double input_copy_ms = 0.0;
-#ifdef FEATHER_WITH_CUDA
     if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::InvalidateTensorDevice(input_tensor.get());
         const auto input_copy_begin = std::chrono::steady_clock::now();
-        if (PrimeTensorDevice(input_tensor.get()) != 0 || kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-            last_error_ = "failed to copy classification input to CUDA: " +
-                          kernel::cuda_detail::CudaLastErrorMessage();
+        auto status = session_->UploadInput(input_name_);
+        if (status.ok()) status = session_->Synchronize();
+        if (!status.ok()) {
+            last_error_ = status.WithContext("classification input transfer").message();
             return -1;
         }
-        const auto input_copy_end = std::chrono::steady_clock::now();
-        input_copy_ms = ElapsedMilliseconds(input_copy_begin, input_copy_end);
+        input_copy_ms = ElapsedMilliseconds(input_copy_begin, std::chrono::steady_clock::now());
     }
-#endif
 
     const auto run_begin = std::chrono::steady_clock::now();
-    int32_t run_status = 0;
-#ifdef FEATHER_WITH_CUDA
-    if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::DeferredHostSyncScope deferred_host_sync;
-        run_status = Runtime().Run();
-    } else
-#endif
-    {
-        run_status = Runtime().Run();
-    }
-    if (run_status != 0) {
-        last_error_ = "classification graph execution failed";
-#ifdef FEATHER_WITH_CUDA
-        if (backend_device_ == DeviceType::CUDA) {
-            last_error_ += ": " + kernel::cuda_detail::CudaLastErrorMessage();
-        }
-#endif
+    const auto run_status = session_->Run();
+    if (!run_status.ok()) {
+        last_error_ = run_status.WithContext("classification graph execution").message();
         return -1;
     }
     const auto run_end = std::chrono::steady_clock::now();
-    auto output = Runtime().GetTensor(output_name_);
-    if (output == nullptr || (output->dims().size() != 1 && output->dims().size() != 2) ||
+    std::shared_ptr<Tensor> output;
+    const auto output_status = session_->ReadOutput(output_name_, &output);
+    if (!output_status.ok()) {
+        last_error_ = output_status.WithContext("classification output").message();
+        return -1;
+    }
+    if ((output->dims().size() != 1 && output->dims().size() != 2) ||
         (output->dims().size() == 2 && output->dims()[0] != 1) ||
         (output->data_type() != DataType::FP16 && output->data_type() != DataType::FP32)) {
         last_error_ = "classification output must be a 1D or [1,C] FP16/FP32 tensor";
         return -1;
     }
-#ifdef FEATHER_WITH_CUDA
-    if (backend_device_ == DeviceType::CUDA) {
-        if (kernel::cuda_detail::SyncTensorToHost(output.get(),
-                                                static_cast<size_t>(output->numel()) *
-                                                    DataTypeBytes(output->data_type()),
-                                                output->raw_data()) != 0) {
-            last_error_ = "failed to copy classification output from CUDA: " +
-                          kernel::cuda_detail::CudaLastErrorMessage();
-            return -1;
-        }
-    }
-#endif
     const int64_t class_count = output->dims()[static_cast<int>(output->dims().size() - 1)];
     if (class_count <= 0) {
         last_error_ = "classification output has no classes";
@@ -574,13 +487,14 @@ int32_t ClassificationRunner::RunOnImage(const std::string& image_path, const Im
                 << " total_ms=" << ElapsedMilliseconds(begin, run_end);
 #ifdef FEATHER_WITH_CUDA
         if (backend_device_ == DeviceType::CUDA) {
+            auto context = Runtime().Backend().Enter();
             const auto cache_stats = kernel::cuda_detail::GetTensorCacheStats();
             summary << " cuda_active_tensors=" << cache_stats.active_tensor_count
                     << " cuda_persistent_tensors=" << cache_stats.persistent_tensor_count
                     << " cuda_free_blocks=" << cache_stats.free_block_count
                     << " cuda_active_bytes=" << cache_stats.active_bytes
                     << " cuda_pooled_bytes=" << cache_stats.pooled_bytes;
-            kernel::cuda_detail::ReleaseTensorDevice(output.get());
+            Runtime().Backend().Release(*output);
         }
 #endif
         last_run_summary_ = summary.str();

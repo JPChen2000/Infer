@@ -74,16 +74,6 @@ size_t TensorBytes(const Tensor& tensor) {
     return static_cast<size_t>(tensor.numel()) * element_bytes;
 }
 
-#ifdef FEATHER_WITH_CUDA
-int SyncTensorFromCuda(const std::shared_ptr<Tensor>& tensor) {
-    if (tensor == nullptr || !tensor->IsInitialized()) {
-        return -1;
-    }
-    const size_t bytes = TensorBytes(*tensor);
-    return bytes == 0 ? -1 : kernel::cuda_detail::SyncTensorToHost(tensor.get(), bytes, tensor->raw_data());
-}
-#endif
-
 std::shared_ptr<Tensor> CreateZeroTensor(const model::TensorDesc& desc) {
     const int64_t numel = Numel(desc.dims);
     const size_t element_bytes = DataTypeBytes(desc.data_type);
@@ -437,66 +427,57 @@ int32_t QwenExecutionPlan::Reset() {
 }
 
 int32_t QwenExecutionPlan::SetRuntimeInputs(const int64_t* values, int64_t count) {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
-    auto token_ids = Runtime().GetTensor(token_input_name_);
-    auto position = Runtime().GetTensor(position_input_name_);
-    auto mask = Runtime().GetTensor(attention_mask_input_name_);
-    if (values == nullptr || count != execution_sequence_ || token_ids == nullptr || position == nullptr ||
-        mask == nullptr || token_ids->numel() != count || position->numel() != 1 ||
-        token_ids->data_type() != DataType::INT64 || position->data_type() != DataType::INT64 ||
-        mask->data_type() != DataType::BF16 || mask->numel() != max_context_) {
-        last_error_ = "Qwen runtime decode inputs have unexpected shape or type";
+    if (!session_ || !values || count != execution_sequence_) {
+        last_error_ = "invalid Qwen decode inputs";
         return -1;
     }
-    std::copy(values, values + count, token_ids->mutable_data<int64_t>());
-    position->mutable_data<int64_t>()[0] = state_.tokens_processed;
-    if (!optimized_execution_) {
-        auto* mask_values = mask->mutable_data<BFloat16>();
-        const uint16_t negative_infinity = FloatToBFloat16(-std::numeric_limits<float>::infinity());
-        const uint16_t zero = FloatToBFloat16(0.0f);
-        const int64_t valid_positions = std::min(state_.tokens_processed, max_context_ - 1) + 1;
-        for (int64_t index = 0; index < max_context_; ++index) {
-            mask_values[index].bits = index >= max_context_ - valid_positions ? zero : negative_infinity;
-        }
+    auto status = session_->WriteInput(token_input_name_, [&](Tensor& input) {
+        if (input.numel() != count || input.data_type() != DataType::INT64)
+            return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen token tensor");
+        std::copy(values, values + count, input.mutable_data<int64_t>());
+        return Status::Ok();
+    });
+    if (status.ok()) {
+        status = session_->WriteInput(position_input_name_, [&](Tensor& position) {
+            if (position.numel() != 1 || position.data_type() != DataType::INT64)
+                return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen position tensor");
+            position.mutable_data<int64_t>()[0] = state_.tokens_processed;
+            return Status::Ok();
+        });
     }
-#ifdef FEATHER_WITH_CUDA
-    if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::InvalidateTensorDevice(token_ids.get());
-        kernel::cuda_detail::InvalidateTensorDevice(position.get());
-        if (!optimized_execution_) kernel::cuda_detail::InvalidateTensorDevice(mask.get());
+    if (status.ok() && !optimized_execution_) {
+        status = session_->WriteInput(attention_mask_input_name_, [&](Tensor& mask) {
+            if (mask.numel() != max_context_ || mask.data_type() != DataType::BF16)
+                return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen attention mask tensor");
+            auto* mask_values = mask.mutable_data<BFloat16>();
+            const uint16_t masked = FloatToBFloat16(-std::numeric_limits<float>::infinity());
+            const int64_t valid_positions = std::min(state_.tokens_processed, max_context_ - 1) + 1;
+            for (int64_t index = 0; index < max_context_; ++index)
+                mask_values[index].bits = index >= max_context_ - valid_positions ? 0 : masked;
+            return Status::Ok();
+        });
     }
-#endif
-    return 0;
+    if (!status.ok()) last_error_ = status.message();
+    return status.ok() ? 0 : -1;
 }
 
 int32_t QwenExecutionPlan::UpdateStates() {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
     const auto status = ApplyStateBindings(Runtime(), states_, backend_device_);
     if (!status.ok()) last_error_ = status.message();
     return status.ok() ? 0 : -1;
 }
 
-int64_t QwenExecutionPlan::SelectGreedyToken() const {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
-    const auto logits = Runtime().GetTensor(logits_output_name_);
-    if (logits == nullptr || logits->numel() <= 0) {
-        return -1;
-    }
-    switch (logits->data_type()) {
+int64_t QwenExecutionPlan::SelectGreedyToken(const Tensor& logits) {
+    if (logits.numel() <= 0) return -1;
+    switch (logits.data_type()) {
         case DataType::FP32:
-            return SelectGreedyFp32(logits->data<float>(), logits->numel());
+            return SelectGreedyFp32(logits.data<float>(), logits.numel());
         case DataType::FP16:
-            return SelectGreedyFp16(logits->data<uint16_t>(), logits->numel());
+            return SelectGreedyFp16(logits.data<uint16_t>(), logits.numel());
         case DataType::BF16:
-            return SelectGreedyBf16(logits->data<BFloat16>(), logits->numel());
+            return SelectGreedyBf16(logits.data<BFloat16>(), logits.numel());
         case DataType::INT64:
-            return logits->numel() == 1 ? logits->data<int64_t>()[0] : -1;
+            return logits.numel() == 1 ? logits.data<int64_t>()[0] : -1;
         default:
             return -1;
     }
@@ -508,9 +489,6 @@ bool QwenExecutionPlan::HasSequenceCapacity() const {
 }
 
 int32_t QwenExecutionPlan::RunStep(const int64_t* token_ids, int64_t count, int64_t* next_token_id, bool read_logits) {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
     if (state_.invalid) {
         last_error_ = "Qwen state is invalid after an execution failure; call Reset before reuse";
         return -1;
@@ -526,6 +504,7 @@ int32_t QwenExecutionPlan::RunStep(const int64_t* token_ids, int64_t count, int6
     int32_t run_status = 0;
     bool states_committed = false;
     std::string runtime_error;
+    std::shared_ptr<Tensor> logits;
     const auto run_runtime = [&]() {
         if (!HasSequenceCapacity()) {
             runtime_error = "Qwen execution exceeds context capacity";
@@ -538,57 +517,63 @@ int32_t QwenExecutionPlan::RunStep(const int64_t* token_ids, int64_t count, int6
         const bool omit_head = !read_logits && terminal_greedy_head_ &&
                                !load_options_.retain_logits &&
                                load_options_.additional_outputs.empty();
-        const auto status = Runtime().RunStatus(omit_head ? logits_output_name_ : std::string{});
+        const auto status = session_->Run(omit_head ? logits_output_name_ : std::string{});
         runtime_error = status.message();
         return status.ok() ? 0 : -1;
     };
 #ifdef FEATHER_WITH_CUDA
     int cuda_graph_slot_used = -1;
     if (backend_device_ == DeviceType::CUDA) {
-        {
-            kernel::cuda_detail::DeferredHostSyncScope deferred_host_sync;
-            // Replay bypasses per-kernel host-cache invalidation. Retained
-            // diagnostic tensors must observe each token's fresh activations.
-            const bool use_cuda_graph = !load_options_.retain_logits && load_options_.additional_outputs.empty() &&
-                                        (execution_sequence_ == 1 || unified_execution_) && !Runtime().ProfilingEnabled() &&
-                                        !cuda_graph_capture_disabled_ &&
-                                        (cuda_graph_slots_[static_cast<size_t>(cuda_graph_slot_)].executable ||
-                                         steps_executed_ > 1);
-            if (!use_cuda_graph) {
-                run_status = run_runtime();
-            } else {
-                const int slot = cuda_graph_slot_;
-                if (cuda_graph_slots_[static_cast<size_t>(slot)].executable == nullptr) {
-                    const int32_t capture_status = CaptureCudaGraph(slot);
-                    if (capture_status != 0) {
-                        cuda_graph_capture_disabled_ = true;
-                        run_status = run_runtime();
-                    }
+        // Replay bypasses per-kernel host-cache invalidation. Retained
+        // diagnostic tensors must observe each token's fresh activations.
+        const bool use_cuda_graph = !load_options_.retain_logits && load_options_.additional_outputs.empty() &&
+                                    (execution_sequence_ == 1 || unified_execution_) && !Runtime().ProfilingEnabled() &&
+                                    !cuda_graph_capture_disabled_ &&
+                                    (cuda_graph_slots_[static_cast<size_t>(cuda_graph_slot_)].executable ||
+                                     steps_executed_ > 1);
+        if (!use_cuda_graph) {
+            run_status = run_runtime();
+        } else {
+            const int slot = cuda_graph_slot_;
+            if (cuda_graph_slots_[static_cast<size_t>(slot)].executable == nullptr) {
+                const int32_t capture_status = CaptureCudaGraph(slot);
+                if (capture_status != 0) {
+                    cuda_graph_capture_disabled_ = true;
+                    run_status = run_runtime();
                 }
-                if (run_status == 0 && !cuda_graph_capture_disabled_) {
-                    run_status = LaunchCudaGraph(slot);
-                    if (run_status == 0) {
-                        cuda_graph_slot_used = slot;
-                        states_committed = cuda_graph_slots_[static_cast<size_t>(slot)].commits_state;
-                    }
-                    if (run_status != 0) {
-                        cuda_graph_capture_disabled_ = true;
-                        run_status = run_runtime();
-                    }
+            }
+            if (run_status == 0 && !cuda_graph_capture_disabled_) {
+                run_status = LaunchCudaGraph(slot);
+                if (run_status == 0) {
+                    cuda_graph_slot_used = slot;
+                    states_committed = cuda_graph_slots_[static_cast<size_t>(slot)].commits_state;
+                }
+                if (run_status != 0) {
+                    cuda_graph_capture_disabled_ = true;
+                    run_status = run_runtime();
                 }
             }
         }
         // The graph logits transfer synchronizes this same stream. Queue it
         // directly after replay so compute and token download share one wait.
         const bool graph_logits_wait = cuda_graph_slot_used >= 0 && read_logits;
-        if (run_status == 0 && !graph_logits_wait && kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-            run_status = -1;
+        if (run_status == 0 && !graph_logits_wait) {
+            const auto status = session_->Synchronize();
+            if (!status.ok()) {
+                runtime_error = status.message();
+                run_status = -1;
+            }
         }
         if (run_status == 0 && read_logits) {
-            run_status = cuda_graph_slot_used >= 0 ? SyncCudaGraphLogits(cuda_graph_slot_used)
-                                                    : SyncTensorFromCuda(Runtime().GetTensor(logits_output_name_));
+            const auto status = cuda_graph_slot_used >= 0 ? ReadCapturedLogits(cuda_graph_slot_used, &logits)
+                                                           : session_->ReadOutput(logits_output_name_, &logits);
+            if (!status.ok()) {
+                runtime_error = status.message();
+                run_status = -1;
+            }
         }
         if (run_status == 0 && states_committed) {
+            auto context = Runtime().Backend().Enter();
             // Replay executes the captured writes without running the tensor
             // cache bookkeeping. Publish device authority for shared recurrent
             // and KV state, including after another plan invalidated it in Reset.
@@ -613,7 +598,8 @@ int32_t QwenExecutionPlan::RunStep(const int64_t* token_ids, int64_t count, int6
         last_error_ = "Qwen runtime graph execution failed";
         if (!runtime_error.empty()) last_error_ += ": " + runtime_error;
 #ifdef FEATHER_WITH_CUDA
-        if (backend_device_ == DeviceType::CUDA) {
+        if (backend_device_ == DeviceType::CUDA && runtime_error.empty()) {
+            auto context = Runtime().Backend().Enter();
             last_error_ += ": " + kernel::cuda_detail::CudaLastErrorMessage();
         }
 #endif
@@ -629,7 +615,15 @@ int32_t QwenExecutionPlan::RunStep(const int64_t* token_ids, int64_t count, int6
     }
 #endif
     if (read_logits) {
-        *next_token_id = SelectGreedyToken();
+        if (!logits) {
+            const auto status = session_->ReadOutput(logits_output_name_, &logits);
+            if (!status.ok()) {
+                state_.invalid = true;
+                last_error_ = status.WithContext("Qwen logits").message();
+                return -1;
+            }
+        }
+        *next_token_id = SelectGreedyToken(*logits);
         if (*next_token_id < 0) {
             state_.invalid = true;
             last_error_ = "Qwen logits are unavailable";
@@ -673,9 +667,8 @@ void QwenExecutionPlan::ResetCudaGraphs() {
 }
 
 int32_t QwenExecutionPlan::CaptureCudaGraph(int slot) {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
+    // Acquiring state may read a device-authoritative replica from an earlier step.
+    auto context_scope = Runtime().Backend().EnterExecution();
     if (!HasSequenceCapacity() || slot < 0 || slot >= static_cast<int>(cuda_graph_slots_.size()) ||
         cuda_graph_slots_[static_cast<size_t>(slot)].executable != nullptr) {
         return -1;
@@ -704,12 +697,10 @@ int32_t QwenExecutionPlan::CaptureCudaGraph(int slot) {
                 return 1;
         }
     }
-    const auto capture_status = Runtime().Backend().Capture([&] {
-        auto status = Runtime().RunStatus();
-        if (!status.ok() || !unified_execution_) return status;
-        return UpdateStates() == 0 ? Status::Ok() :
-            Status::Error(StatusCode::kExecutionFailed, "failed to capture Qwen state commit");
-    }, &executable);
+    const auto capture_status = session_->CaptureDeviceExecution(&executable, [&] {
+        if (!unified_execution_ || UpdateStates() == 0) return Status::Ok();
+        return Status::Error(StatusCode::kExecutionFailed, last_error_).WithContext("capture Qwen state commit");
+    });
     if (!capture_status.ok()) return 1;
     auto logits = Runtime().GetTensor(logits_output_name_);
     const size_t logits_bytes = logits == nullptr ? 0 : TensorBytes(*logits);
@@ -738,9 +729,6 @@ int32_t QwenExecutionPlan::CaptureCudaGraph(int slot) {
 }
 
 int32_t QwenExecutionPlan::LaunchCudaGraph(int slot) {
-#ifdef FEATHER_WITH_CUDA
-    auto context_scope = Runtime().Backend().Enter();
-#endif
     if (!HasSequenceCapacity() || slot < 0 || slot >= static_cast<int>(cuda_graph_slots_.size())) {
         return -1;
     }
@@ -750,24 +738,27 @@ int32_t QwenExecutionPlan::LaunchCudaGraph(int slot) {
     return 0;
 }
 
-int32_t QwenExecutionPlan::SyncCudaGraphLogits(int slot) {
-#ifdef FEATHER_WITH_CUDA
+Status QwenExecutionPlan::ReadCapturedLogits(int slot, std::shared_ptr<Tensor>* output) {
     auto context_scope = Runtime().Backend().Enter();
-#endif
     if (slot < 0 || slot >= static_cast<int>(cuda_graph_slots_.size())) {
-        return -1;
+        return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen capture slot");
     }
     const auto& graph_slot = cuda_graph_slots_[static_cast<size_t>(slot)];
     auto logits = Runtime().GetTensor(logits_output_name_);
     const auto stream = kernel::cuda_detail::InferenceStream();
     if (graph_slot.logits_device == nullptr || graph_slot.logits_bytes == 0 || logits == nullptr ||
-        graph_slot.logits_bytes != TensorBytes(*logits) || stream == nullptr ||
-        cudaMemcpyAsync(logits->mutable_data(graph_slot.logits_bytes), graph_slot.logits_device, graph_slot.logits_bytes, cudaMemcpyDeviceToHost,
-                        stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -1;
+        graph_slot.logits_bytes != TensorBytes(*logits) || stream == nullptr) {
+        return Status::Error(StatusCode::kExecutionFailed, "Qwen capture logits buffer is unavailable");
     }
-    return kernel::cuda_detail::SynchronizeInferenceStream();
+    const auto copy = cudaMemcpyAsync(logits->mutable_data(graph_slot.logits_bytes), graph_slot.logits_device,
+                                      graph_slot.logits_bytes, cudaMemcpyDeviceToHost, stream);
+    if (copy != cudaSuccess) {
+        (void)cudaGetLastError();
+        return Status::Error(StatusCode::kExecutionFailed, cudaGetErrorString(copy)).WithContext("Qwen capture logits");
+    }
+    const auto status = session_->Synchronize();
+    if (status.ok()) *output = std::move(logits);
+    return status.WithContext("Qwen capture logits");
 }
 
 #endif
@@ -1036,15 +1027,15 @@ int32_t QwenRunner::ReadOutputInternal(const std::string& name, std::vector<floa
         last_error_ = "Qwen output is not readable: " + name;
         return -1;
     }
-    const auto tensor = Runtime().GetTensor(name);
-    if (!tensor || tensor->numel() <= 0 ||
+    std::shared_ptr<Tensor> tensor;
+    const auto status = decode_plan_->session_->ReadOutput(name, &tensor);
+    if (!status.ok()) { last_error_ = status.message(); return -1; }
+    if (tensor->numel() <= 0 ||
         (tensor->data_type() != DataType::FP32 && tensor->data_type() != DataType::BF16 &&
          tensor->data_type() != DataType::FP16)) {
         last_error_ = "Qwen diagnostic output must be floating point: " + name;
         return -1;
     }
-    const auto status = Runtime().Backend().ReadHost(*tensor);
-    if (!status.ok()) { last_error_ = status.message(); return -1; }
     std::vector<float> result(static_cast<size_t>(tensor->numel()));
     for (size_t i = 0; i < result.size(); ++i) {
         result[i] = tensor->data_type() == DataType::FP32 ? tensor->data<float>()[i] :

@@ -203,30 +203,8 @@ Status RuntimeGraph::CheckStatus() const {
     const auto bindings = CheckTensorBindings();
     if (!bindings.ok()) return bindings;
     for (const auto& value : contracts_) {
-        const auto found = tensors_.find(value.name);
-        if (found == tensors_.end() || found->second != value.tensor)
-            return Status::Error(StatusCode::kInvalidArgument, "compiled tensor binding changed: " + value.name);
-        bool shape_matches = value.tensor->dims() == value.descriptor->dims();
-        if (value.bounded_leading_dimension) {
-            const auto& actual = value.tensor->dims().data();
-            const auto& capacity = value.descriptor->dims().data();
-            shape_matches = actual.size() == capacity.size() && !actual.empty() && actual[0] >= 0 &&
-                            actual[0] <= capacity[0] &&
-                            std::equal(actual.begin() + 1, actual.end(), capacity.begin() + 1);
-        }
-        const bool has_capacity = value.bounded_leading_dimension
-                                      ? value.tensor->storage() &&
-                                            value.tensor->offset() <= value.tensor->storage()->size() &&
-                                            value.bytes <= value.tensor->storage()->size() - value.tensor->offset()
-                                      : value.tensor->memory_size() >= value.bytes;
-        if (!shape_matches || value.tensor->data_type() != value.descriptor->data_type() ||
-            value.tensor->layout() != value.descriptor->layout() || !value.tensor->IsInitialized() || !has_capacity ||
-            (value.fixed_quantization &&
-             !HasSameQuantization(value.tensor->quantization(), value.descriptor->quantization())))
-            return Status::Error(StatusCode::kInvalidArgument, "compiled tensor contract changed: " + value.name);
-        if (value.fixed_values && value.bytes &&
-            std::memcmp(value.tensor->raw_data(), value.fixed_values->data(), value.bytes) != 0)
-            return Status::Error(StatusCode::kInvalidArgument, "compiled control values changed: " + value.name);
+        const auto status = CheckTensorContract(value);
+        if (!status.ok()) return status;
     }
     for (const auto& node : nodes_) {
         if (node.kernel == nullptr || !node.kernel->OwnsParam()) {
@@ -236,14 +214,47 @@ Status RuntimeGraph::CheckStatus() const {
     return Status::Ok();
 }
 
+Status RuntimeGraph::CheckTensorContract(const TensorContract& value) const {
+    const auto found = tensors_.find(value.name);
+    if (found == tensors_.end() || found->second != value.tensor)
+        return Status::Error(StatusCode::kInvalidArgument, "compiled tensor binding changed: " + value.name);
+    bool shape_matches = value.tensor->dims() == value.descriptor->dims();
+    if (value.bounded_leading_dimension) {
+        const auto& actual = value.tensor->dims().data();
+        const auto& capacity = value.descriptor->dims().data();
+        shape_matches = actual.size() == capacity.size() && !actual.empty() && actual[0] >= 0 &&
+                        actual[0] <= capacity[0] &&
+                        std::equal(actual.begin() + 1, actual.end(), capacity.begin() + 1);
+    }
+    const bool has_capacity = value.bounded_leading_dimension
+                                  ? value.tensor->storage() &&
+                                        value.tensor->offset() <= value.tensor->storage()->size() &&
+                                        value.bytes <= value.tensor->storage()->size() - value.tensor->offset()
+                                  : value.tensor->memory_size() >= value.bytes;
+    if (!shape_matches || value.tensor->data_type() != value.descriptor->data_type() ||
+        value.tensor->layout() != value.descriptor->layout() || !value.tensor->IsInitialized() || !has_capacity ||
+        (value.fixed_quantization &&
+         !HasSameQuantization(value.tensor->quantization(), value.descriptor->quantization())))
+        return Status::Error(StatusCode::kInvalidArgument, "compiled tensor contract changed: " + value.name);
+    if (value.fixed_values && value.bytes &&
+        std::memcmp(value.tensor->raw_data(), value.fixed_values->data(), value.bytes) != 0)
+        return Status::Error(StatusCode::kInvalidArgument, "compiled control values changed: " + value.name);
+    return Status::Ok();
+}
+
+Status RuntimeGraph::CheckTensorBinding(const std::string& name, const TensorBindingContract& expected) const {
+    const auto found = tensors_.find(name);
+    if (found == tensors_.end() || found->second != expected.tensor ||
+        (expected.tensor->storage() ? expected.tensor->storage()->id() : 0) != expected.storage_id ||
+        expected.tensor->offset() != expected.offset)
+        return Status::Error(StatusCode::kInvalidArgument, "runtime storage view changed: " + name);
+    return Status::Ok();
+}
+
 Status RuntimeGraph::CheckTensorBindings() const {
     for (const auto& item : binding_contracts_) {
-        const auto found = tensors_.find(item.first);
-        const auto& expected = item.second;
-        if (found == tensors_.end() || found->second != expected.tensor ||
-            (expected.tensor->storage() ? expected.tensor->storage()->id() : 0) != expected.storage_id ||
-            expected.tensor->offset() != expected.offset)
-            return Status::Error(StatusCode::kInvalidArgument, "runtime storage view changed: " + item.first);
+        const auto status = CheckTensorBinding(item.first, item.second);
+        if (!status.ok()) return status;
     }
     return Status::Ok();
 }

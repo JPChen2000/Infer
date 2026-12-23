@@ -119,6 +119,10 @@ class RuntimeGraph {
     friend class CompiledGraph;
     friend class ExecutionSession;
     friend class StateBindingAccess;
+    struct TensorContract;
+    struct TensorBindingContract;
+    Status CheckTensorContract(const TensorContract& value) const;
+    Status CheckTensorBinding(const std::string& name, const TensorBindingContract& expected) const;
     Status CheckTensorBindings() const;
     void CaptureTensorBindings();
     void RecordStateStorageSwap(const Tensor& first, const Tensor& second);

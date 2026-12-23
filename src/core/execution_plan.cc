@@ -512,6 +512,11 @@ Status CompiledGraph::CreateSession(std::unique_ptr<ExecutionSession>* result, c
         }
         auto installed = InstallRuntime(runtime, bindings);
         if (!installed.ok()) return installed;
+        for (const auto& contract : runtime.contracts_) {
+            if (session->inputs_.count(contract.name) || session->outputs_.count(contract.name))
+                session->boundary_contracts_.emplace(contract.name, &contract);
+            if (contract.fixed_values) session->fixed_inputs_.insert(contract.tensor.get());
+        }
         runtime.uses_memory_plan_ = session->reuses_memory_;
         auto status = runtime.FinalizeStatus();
         if (!status.ok()) return status;
@@ -521,13 +526,34 @@ Status CompiledGraph::CreateSession(std::unique_ptr<ExecutionSession>* result, c
     } catch (const std::exception& error) { return BuildError(error.what()).WithContext("instantiate session"); }
 }
 
-Status ExecutionSession::Run() {
+Status ExecutionSession::Run(const std::string& unused_terminal_output) {
     try {
         auto scope = runtime_.Backend().EnterExecution();
-        return runtime_.RunStatus();
+        return runtime_.RunStatus(unused_terminal_output);
     } catch (const std::exception& error) {
         return Status::Error(StatusCode::kExecutionFailed, error.what()).WithContext("execute session");
     }
+}
+
+Status ExecutionSession::Synchronize() { return runtime_.Backend().Synchronize(); }
+
+Status ExecutionSession::CaptureDeviceExecution(std::unique_ptr<ExecutionCapture>* result,
+                                                 const std::function<Status()>& after_run) {
+    if (!result) return Status::Error(StatusCode::kInvalidArgument, "null capture destination");
+    return runtime_.Backend().Capture([&] {
+        auto scope = runtime_.Backend().EnterExecution();
+        const auto status = runtime_.RunStatus();
+        return status.ok() && after_run ? after_run() : status;
+    }, result);
+}
+
+Status ExecutionSession::CheckBoundaryTensor(const std::string& name) const {
+    const auto contract = boundary_contracts_.find(name);
+    const auto binding = runtime_.binding_contracts_.find(name);
+    if (contract == boundary_contracts_.end() || binding == runtime_.binding_contracts_.end())
+        return Status::Error(StatusCode::kNotFound, "unknown session boundary: " + name);
+    const auto status = runtime_.CheckTensorBinding(name, binding->second);
+    return status.ok() ? runtime_.CheckTensorContract(*contract->second) : status;
 }
 
 Status ExecutionSession::BindInput(const std::string& name, std::shared_ptr<Tensor> tensor) {
@@ -551,14 +577,47 @@ Status ExecutionSession::BindInput(const std::string& name, std::shared_ptr<Tens
     return Status::Ok();
 }
 
+Status ExecutionSession::WriteInput(const std::string& name, const std::function<Status(Tensor&)>& write) {
+    if (!write || !inputs_.count(name))
+        return Status::Error(StatusCode::kInvalidArgument, "invalid session input writer: " + name);
+    auto status = CheckBoundaryTensor(name);
+    if (!status.ok()) return status;
+    auto tensor = runtime_.GetTensor(name);
+    if (fixed_inputs_.count(tensor.get()))
+        return Status::Error(StatusCode::kInvalidArgument, "cannot write compiled control input: " + name);
+    try {
+        status = write(*tensor);
+    } catch (const std::exception& error) {
+        status = Status::Error(StatusCode::kExecutionFailed, error.what());
+    }
+    runtime_.Backend().HostWritten(*tensor);
+    return status.ok() ? CheckBoundaryTensor(name) : status;
+}
+
+Status ExecutionSession::UploadInput(const std::string& name) {
+    if (!inputs_.count(name)) return Status::Error(StatusCode::kNotFound, "unknown session input: " + name);
+    const auto status = CheckBoundaryTensor(name);
+    return status.ok() ? runtime_.Backend().Upload(*runtime_.GetTensor(name)) : status;
+}
+
 Status ExecutionSession::ReadOutput(const std::string& name, std::shared_ptr<Tensor>* output) {
     if (!output) return Status::Error(StatusCode::kInvalidArgument, "null output destination");
-    const auto checked = runtime_.CheckStatus();
+    if (!outputs_.count(name)) return Status::Error(StatusCode::kNotFound, "unknown output: " + name);
+    const auto checked = CheckBoundaryTensor(name);
     if (!checked.ok()) return checked;
-    auto tensor = outputs_.count(name) ? runtime_.GetTensor(name) : nullptr;
-    if (!tensor) return Status::Error(StatusCode::kNotFound, "unknown output: " + name);
+    auto tensor = runtime_.GetTensor(name);
     const auto status = runtime_.Backend().ReadHost(*tensor);
     if (status.ok()) *output = std::move(tensor);
     return status;
+}
+
+Status ExecutionSession::UseDeviceOutput(const std::string& name,
+                                         const std::function<Status(const Tensor&)>& consume) {
+    if (!consume) return Status::Error(StatusCode::kInvalidArgument, "null output consumer");
+    if (!outputs_.count(name)) return Status::Error(StatusCode::kNotFound, "unknown output: " + name);
+    const auto checked = CheckBoundaryTensor(name);
+    if (!checked.ok()) return checked;
+    auto scope = runtime_.Backend().EnterExecution();
+    return consume(*runtime_.GetTensor(name));
 }
 }  // namespace feather

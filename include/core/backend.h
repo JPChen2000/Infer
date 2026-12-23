@@ -61,6 +61,9 @@ class BackendContext {
         return Status::Error(StatusCode::kUnsupported, "execution capture unavailable");
     }
     virtual Status Synchronize() { return Status::Ok(); }
+    virtual Status Upload(Tensor&) {
+        return Status::Error(StatusCode::kUnsupported, "device upload unavailable");
+    }
     virtual void SetWorkspaceLimit(size_t) {}
     virtual void SetFp8WeightCacheLimit(size_t) {}
     virtual Status ReadHost(Tensor&) { return Status::Ok(); }

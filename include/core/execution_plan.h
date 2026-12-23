@@ -105,19 +105,34 @@ class ExecutionSession {
  public:
     explicit ExecutionSession(std::unique_ptr<BackendContext> backend = nullptr) : runtime_(std::move(backend)) {}
     // CUDA results remain on device until ReadOutput or another host consumer.
-    Status Run();
+    Status Run(const std::string& unused_terminal_output = {});
+    Status Synchronize();
+    // Record backend device work. The caller owns the capture, keeps its buffers
+    // stable, and handles input refresh and output coherence on replay. Host work
+    // inside the recording runs once and must be safe to omit from replay.
+    Status CaptureDeviceExecution(std::unique_ptr<ExecutionCapture>* result,
+                                  const std::function<Status()>& after_run = {});
     Status BindInput(const std::string& name, std::shared_ptr<Tensor> tensor);
+    // Write the complete input into the session's existing host allocation.
+    // The callback may only change its payload and must not read old device data.
+    Status WriteInput(const std::string& name, const std::function<Status(Tensor&)>& write);
+    Status UploadInput(const std::string& name);
     Status ReadOutput(const std::string& name, std::shared_ptr<Tensor>* output);
+    // Run a device consumer in the session's execution scope without reading host data.
+    Status UseDeviceOutput(const std::string& name, const std::function<Status(const Tensor&)>& consume);
     RuntimeGraph& runtime() { return runtime_; }
     const RuntimeGraph& runtime() const { return runtime_; }
     bool ReusesMemory() const { return reuses_memory_; }
     const SessionMemoryUsage& memory_usage() const { return memory_usage_; }
  private:
     friend class CompiledGraph;
+    Status CheckBoundaryTensor(const std::string& name) const;
     RuntimeGraph runtime_;
     bool reuses_memory_{false};
     SessionMemoryUsage memory_usage_;
     std::unordered_set<std::string> inputs_, outputs_;
+    std::unordered_map<std::string, const RuntimeGraph::TensorContract*> boundary_contracts_;
+    std::unordered_set<const Tensor*> fixed_inputs_;
 };
 
 }  // namespace feather

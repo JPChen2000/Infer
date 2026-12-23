@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include "demo/yolov5_runner.h"
+#include "demo/internal/vision_session.h"
 
 #include <algorithm>
 #include <chrono>
@@ -93,70 +94,11 @@ const char* DeviceBackendName(DeviceType device) {
     }
 }
 
-size_t TensorTransferBytes(const Tensor& tensor) {
-    const auto dtype_bytes = DataTypeBytes(tensor.data_type());
-    if (dtype_bytes == 0) {
-        return tensor.memory_size();
-    }
-    return static_cast<size_t>(std::max<int64_t>(0, tensor.numel())) * dtype_bytes;
-}
-
-#ifdef FEATHER_WITH_CUDA
-int PrimeTensorDevice(Tensor* tensor) {
-    if (tensor == nullptr || !tensor->IsInitialized()) {
-        return 0;
-    }
-    void* device_ptr = nullptr;
-    return kernel::cuda_detail::AcquireTensorDevice(tensor, TensorTransferBytes(*tensor), tensor->raw_data(), &device_ptr);
-}
-
-int PrimeConstantTensorDevices(const model::ModelDesc& model, RuntimeGraph* runtime_graph) {
-    if (runtime_graph == nullptr) {
-        return -1;
-    }
-    for (const auto& value : model.graph.values) {
-        if (!value.constant) {
-            continue;
-        }
-        auto tensor = runtime_graph->GetTensor(value.tensor.name);
-        if (tensor == nullptr || PrimeTensorDevice(tensor.get()) != 0) {
-            return -1;
-        }
-        kernel::cuda_detail::MarkTensorDevicePersistent(tensor.get(), true);
-    }
-    return kernel::cuda_detail::SynchronizeInferenceStream();
-}
-
-int WarmupRuntimeGraph(RuntimeGraph* runtime_graph, const std::string& output_name, std::string* error) {
-    if (runtime_graph == nullptr) {
-        return -1;
-    }
-    {
-        kernel::cuda_detail::DeferredHostSyncScope deferred_host_sync;
-        const auto status = runtime_graph->RunStatus();
-        if (!status.ok()) {
-            *error = "YOLO warmup: " + status.message();
-            return -1;
-        }
-    }
-    if (kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-        *error = "YOLO CUDA warmup synchronization failed: " + kernel::cuda_detail::CudaLastErrorMessage();
-        return -1;
-    }
-    auto output_tensor = runtime_graph->GetTensor(output_name);
-    if (output_tensor != nullptr) {
-        kernel::cuda_detail::ReleaseTensorDevice(output_tensor.get());
-    }
-    return 0;
-}
-#endif
-
 }  // namespace
 
 const Tensor* Yolov5Runner::LastRawOutput() const {
-    auto tensor = Runtime().GetTensor(output_name_);
-    if (!tensor || !Runtime().Backend().ReadHost(*tensor).ok()) return nullptr;
-    return tensor.get();
+    std::shared_ptr<Tensor> tensor;
+    return session_ && session_->ReadOutput(output_name_, &tensor).ok() ? tensor.get() : nullptr;
 }
 
 bool ParseYolov5Backend(const std::string& value, Yolov5Backend* backend) {
@@ -265,9 +207,6 @@ DataLayout ResolveInputLayout(DataLayout model_layout, Yolov5LayoutOverride over
 
 int32_t Yolov5Runner::RunOnImage(const std::string& image_path, const ImageData& image, float conf_thresh,
                                  float iou_thresh, std::vector<Detection>* detections, bool record_summary) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     if (detections == nullptr) {
         last_error_ = "YOLO detection destination is null";
         return -1;
@@ -282,99 +221,73 @@ int32_t Yolov5Runner::RunOnImage(const std::string& image_path, const ImageData&
 
     LetterboxInfo letterbox;
     const auto preprocess_begin = std::chrono::steady_clock::now();
-    auto runtime_input = Runtime().GetTensor(input_name_);
-    if (runtime_input == nullptr) {
-        last_error_ = "YOLO runtime input is missing: " + input_name_;
-        return -1;
-    }
-    if (PreprocessImageToTensor(image, input_size_, input_dtype_, runtime_input.get(), &letterbox) != 0) {
-        last_error_ = "failed to preprocess YOLO input image";
+    const auto input_status = session_->WriteInput(input_name_, [&](Tensor& input) {
+        return PreprocessImageToTensor(image, input_size_, input_dtype_, &input, &letterbox) == 0 ? Status::Ok()
+            : Status::Error(StatusCode::kInvalidArgument, "failed to preprocess YOLO input image");
+    });
+    if (!input_status.ok()) {
+        last_error_ = input_status.message();
         return -1;
     }
     last_letterbox_ = letterbox;
     double input_copy_ms = 0.0;
-#ifdef FEATHER_WITH_CUDA
     if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::InvalidateTensorDevice(runtime_input.get());
         const auto input_copy_begin = std::chrono::steady_clock::now();
-        if (PrimeTensorDevice(runtime_input.get()) != 0 || kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-            last_error_ = "YOLO CUDA input transfer failed: " + kernel::cuda_detail::CudaLastErrorMessage();
+        auto status = session_->UploadInput(input_name_);
+        if (status.ok()) status = session_->Synchronize();
+        if (!status.ok()) {
+            last_error_ = status.WithContext("YOLO input transfer").message();
             return -1;
         }
-        const auto input_copy_end = std::chrono::steady_clock::now();
-        input_copy_ms = ElapsedMilliseconds(input_copy_begin, input_copy_end);
+        input_copy_ms = ElapsedMilliseconds(input_copy_begin, std::chrono::steady_clock::now());
     }
-#endif
     const auto preprocess_end = std::chrono::steady_clock::now();
 
     const auto rungraph_begin = std::chrono::steady_clock::now();
-    Status run_status;
-#ifdef FEATHER_WITH_CUDA
-    if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::DeferredHostSyncScope deferred_host_sync;
-        run_status = Runtime().RunStatus();
-    } else
-#endif
-    {
-        run_status = Runtime().RunStatus();
-    }
-    if (!run_status.ok()) {
-        last_error_ = run_status.WithContext("YOLO graph execution").message();
+    auto status = session_->Run();
+    if (status.ok() && backend_device_ == DeviceType::CUDA) status = session_->Synchronize();
+    if (!status.ok()) {
+        last_error_ = status.WithContext("YOLO graph execution").message();
         return -1;
     }
-#ifdef FEATHER_WITH_CUDA
-    // Graph time includes execution on the device, including when every node
-    // remains on CUDA and no Common fallback forces an earlier synchronization.
-    if (backend_device_ == DeviceType::CUDA && kernel::cuda_detail::SynchronizeInferenceStream() != 0) {
-        last_error_ = "YOLO CUDA graph synchronization failed: " + kernel::cuda_detail::CudaLastErrorMessage();
-        return -1;
-    }
-#endif
     const auto rungraph_end = std::chrono::steady_clock::now();
 
-    auto output_tensor = Runtime().GetTensor(output_name_);
-    if (output_tensor == nullptr) {
-        last_error_ = "YOLO runtime output is missing: " + output_name_;
-        return -1;
-    }
-    bool cuda_nms = false;
+    auto postprocess_begin = std::chrono::steady_clock::now();
+    std::shared_ptr<Tensor> output_tensor;
 #ifdef FEATHER_WITH_CUDA
-    cuda_nms = backend_device_ == DeviceType::CUDA && detection_metadata_.nms_required;
-    if (backend_device_ == DeviceType::CUDA && !cuda_nms) {
-        if (kernel::cuda_detail::SyncTensorToHost(output_tensor.get(),
-                                                 static_cast<size_t>(output_tensor->numel()) *
-                                                     DataTypeBytes(output_tensor->data_type()),
-                                                 output_tensor->raw_data()) != 0) {
-            last_error_ = "YOLO CUDA output transfer failed: " + kernel::cuda_detail::CudaLastErrorMessage();
-            return -1;
-        }
-    }
-#endif
-    const auto postprocess_begin = std::chrono::steady_clock::now();
-    bool decoded = false;
-#ifdef FEATHER_WITH_CUDA
+    const bool cuda_nms = backend_device_ == DeviceType::CUDA && detection_metadata_.nms_required;
     if (cuda_nms) {
-        decoded = DecodeYoloDetectionsCuda(*output_tensor, detection_metadata_, letterbox,
-                                          image.width, image.height, conf_thresh, iou_thresh,
-                                          max_detections_, detections, &last_error_);
+        status = session_->UseDeviceOutput(output_name_, [&](const Tensor& output) {
+            return DecodeYoloDetectionsCuda(output, detection_metadata_, letterbox, image.width, image.height,
+                                           conf_thresh, iou_thresh, max_detections_, detections, &last_error_)
+                ? Status::Ok() : Status::Error(StatusCode::kExecutionFailed, last_error_);
+        });
     } else
 #endif
     {
-        decoded = DecodeYoloDetections(*output_tensor, detection_metadata_, letterbox,
-                                       image.width, image.height, conf_thresh, iou_thresh,
-                                       max_detections_, detections, &last_error_);
+        status = session_->ReadOutput(output_name_, &output_tensor);
+        postprocess_begin = std::chrono::steady_clock::now();
+        if (status.ok() && !DecodeYoloDetections(*output_tensor, detection_metadata_, letterbox, image.width,
+                                                 image.height, conf_thresh, iou_thresh, max_detections_,
+                                                 detections, &last_error_)) {
+            status = Status::Error(StatusCode::kExecutionFailed, last_error_);
+        }
     }
     const auto postprocess_end = std::chrono::steady_clock::now();
 #ifdef FEATHER_WITH_CUDA
     kernel::cuda_detail::TensorCacheStats cuda_cache_stats;
     if (backend_device_ == DeviceType::CUDA) {
         // Keep raw output on device for an optional LastRawOutput()/JSON read.
-        // Ordinary detection only downloads the selected candidate records.
-        if (!cuda_nms) kernel::cuda_detail::ReleaseTensorDevice(output_tensor.get());
+        auto& backend = Runtime().Backend();
+        auto context = backend.Enter();
+        if (!cuda_nms && output_tensor) backend.Release(*output_tensor);
         cuda_cache_stats = kernel::cuda_detail::GetTensorCacheStats();
     }
 #endif
-    if (!decoded) return -1;
+    if (!status.ok()) {
+        last_error_ = status.WithContext("YOLO postprocessing").message();
+        return -1;
+    }
 
     if (record_summary) {
         std::ostringstream build_ss;
@@ -430,9 +343,6 @@ int32_t Yolov5Runner::RunOnImage(const std::string& image_path, const ImageData&
 
 int32_t Yolov5Runner::RunPreparedImage(const ImageData& image, float conf_thresh, float iou_thresh,
                                        std::vector<Detection>* detections) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     last_error_.clear();
     if (detections == nullptr || !loaded_) {
         last_error_ = "YOLO runner must be loaded and detections must not be null";
@@ -577,12 +487,12 @@ int32_t Yolov5Runner::Load(const std::string& model_path, Yolov5Backend backend,
 #ifdef FEATHER_WITH_CUDA
     kernel::cuda_detail::TensorCacheStats cuda_cache_stats;
     if (backend_device_ == DeviceType::CUDA) {
-        kernel::cuda_detail::ExecutionContextScope session_scope(Runtime().CudaContext());
-        if (PrimeConstantTensorDevices(model, &Runtime()) != 0) {
-            last_error_ = "failed to initialize YOLO CUDA weights: " + kernel::cuda_detail::CudaLastErrorMessage();
+        const auto warmup = internal::WarmupVisionSession(*session_, model.graph, output_name_);
+        if (!warmup.ok()) {
+            last_error_ = warmup.WithContext("YOLO CUDA warmup").message();
             return -1;
         }
-        if (WarmupRuntimeGraph(&Runtime(), output_name_, &last_error_) != 0) return -1;
+        auto context = Runtime().Backend().Enter();
         cuda_cache_stats = kernel::cuda_detail::GetTensorCacheStats();
     }
 #endif
@@ -624,9 +534,6 @@ int32_t Yolov5Runner::Load(const std::string& model_path, Yolov5Backend backend,
 
 int32_t Yolov5Runner::Run(const std::string& image_path, float conf_thresh, float iou_thresh,
                           std::vector<Detection>* detections) {
-#ifdef FEATHER_WITH_CUDA
-    kernel::cuda_detail::ExecutionContextScope context_scope(Runtime().CudaContext());
-#endif
     last_error_.clear();
     if (detections == nullptr || !loaded_) {
         last_error_ = "YOLO runner must be loaded and detections must not be null";
